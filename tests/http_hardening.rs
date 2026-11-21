@@ -1,0 +1,295 @@
+//! TCP regressions for HTTP connection and request cleanup.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use byte_stream::server::{BlobServer, Resolve, Resolved, ServerOptions};
+use hyperblobs::Blobs;
+use hypercore::crypto::KeyPair;
+use hypercore::storage::Store;
+use hypercore::{Core, CoreOptions};
+use hypercore_id_encoding::z32;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
+
+const SHORT: Duration = Duration::from_millis(500);
+const SOCKET: Duration = Duration::from_secs(2);
+
+fn resolver(core: Core) -> Resolve {
+    Arc::new(move |key| {
+        let session = (key == *core.key()).then(|| core.session(true));
+        Box::pin(async move { session.map(|session| Resolved { session }) })
+    })
+}
+
+async fn server(core: Core, header_timeout: Duration) -> BlobServer {
+    BlobServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerOptions {
+            token: None,
+            header_timeout,
+            ..Default::default()
+        },
+        resolver(core),
+    )
+    .await
+    .unwrap()
+}
+
+async fn blob() -> (tempfile::TempDir, Core, hyperblobs::BlobId) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let core = Core::open(
+        &store,
+        CoreOptions {
+            key_pair: Some(KeyPair::from_seed(&[9; 32])),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = Blobs::new(core.clone(), 4).put(b"abcdefgh").await.unwrap();
+    (dir, core, id)
+}
+
+fn path(core: &Core, id: &hyperblobs::BlobId, mime: &str) -> String {
+    format!(
+        "/?key={}&blob={}&type={}",
+        hypercore_id_encoding::encode(core.key()),
+        z32::encode(&compact_encoding::encode(id)),
+        mime.replace('/', "%2F"),
+    )
+}
+
+async fn until(what: &str, within: Duration, f: impl Fn() -> bool) {
+    timeout(within, async {
+        while !f() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+async fn read_headers(stream: TcpStream) -> io::Result<String> {
+    let mut stream = BufReader::new(stream);
+    let mut raw = Vec::new();
+    loop {
+        if stream.read_until(b'\n', &mut raw).await? == 0 {
+            break;
+        }
+        if raw.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(String::from_utf8(raw).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_during_open_frees_the_request() {
+    let (_dir, core, id) = blob().await;
+    core.clear(id.block_offset, id.block_end().unwrap())
+        .await
+        .unwrap();
+    let baseline = core.session_count();
+    let server = server(core.clone(), Duration::from_secs(5)).await;
+    let mut client = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(
+        SOCKET,
+        client.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\nRange: bytes=1-\r\n\r\n",
+                path(&core, &id, "video/mp4")
+            )
+            .as_bytes(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    until("opening request", SHORT, || server.active_streams() == 1).await;
+    drop(client);
+    until("request cleanup", SHORT, || {
+        server.active_streams() == 0 && core.session_count() == baseline
+    })
+    .await;
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_client_is_dropped_by_the_header_timeout() {
+    let (_dir, core, _) = blob().await;
+    let server = server(core, Duration::from_millis(200)).await;
+    for partial in [b"".as_slice(), b"GET / HTTP/1.1\r\nHo".as_slice()] {
+        let mut client = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+            .await
+            .unwrap()
+            .unwrap();
+        if !partial.is_empty() {
+            timeout(SOCKET, client.write_all(partial))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // The server must close the connection within SOCKET. It may send a timeout response
+        // first (the HTTP library's choice), so read through it to the end of the stream.
+        let mut sink = [0; 256];
+        timeout(SOCKET, async {
+            while !matches!(client.read(&mut sink).await, Ok(0) | Err(_)) {}
+        })
+        .await
+        .expect("the server keeps a silent client open");
+    }
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_keep_alive_connection_is_closed() {
+    let (_dir, core, _) = blob().await;
+    let server = server(core, Duration::from_millis(200)).await;
+    let mut client = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(
+        SOCKET,
+        client.write_all(b"OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Keep the socket: the response must arrive, then the server must close the idle connection.
+    let mut client = BufReader::new(client);
+    let mut raw = Vec::new();
+    timeout(SOCKET, async {
+        while !raw.ends_with(b"\r\n\r\n") {
+            assert_ne!(client.read_until(b'\n', &mut raw).await.unwrap(), 0);
+        }
+    })
+    .await
+    .unwrap();
+    let headers = String::from_utf8(raw).unwrap();
+    assert!(headers.starts_with("HTTP/1.1 204"), "{headers}");
+    let mut rest = Vec::new();
+    let closed = timeout(Duration::from_secs(2), client.read_until(b'\n', &mut rest))
+        .await
+        .expect("the server keeps an idle kept-alive connection open");
+    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_are_capped() {
+    let (_dir, core, _) = blob().await;
+    let server = server(core, Duration::from_secs(5)).await;
+    let mut clients = Vec::with_capacity(256);
+    for _ in 0..256 {
+        clients.push(
+            timeout(SOCKET, TcpStream::connect(server.local_addr()))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let mut extra = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(
+        SOCKET,
+        extra.write_all(b"OPTIONS / HTTP/1.1\r\nHost: x\r\n\r\n"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut one = [0; 1];
+    assert!(
+        timeout(Duration::from_millis(200), extra.read(&mut one))
+            .await
+            .is_err()
+    );
+    clients.remove(0);
+    let headers = timeout(SOCKET, read_headers(extra)).await.unwrap().unwrap();
+    assert!(headers.starts_with("HTTP/1.1 204"), "{headers}");
+    drop(clients);
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_query_is_restricted_and_nosniff_is_sent() {
+    let (_dir, core, id) = blob().await;
+    let server = server(core.clone(), Duration::from_secs(5)).await;
+    for (mime, expected) in [
+        ("text/html", "application/octet-stream"),
+        ("video/mp4", "video/mp4"),
+    ] {
+        let mut client = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(
+            SOCKET,
+            client.write_all(
+                format!(
+                    "HEAD {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                    path(&core, &id, mime)
+                )
+                .as_bytes(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let headers = timeout(SOCKET, read_headers(client))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            headers.contains(&format!("content-type: {expected}\r\n")),
+            "{headers}"
+        );
+        assert!(
+            headers.contains("x-content-type-options: nosniff\r\n"),
+            "{headers}"
+        );
+    }
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_stops_a_request_that_is_still_opening() {
+    let (_dir, core, id) = blob().await;
+    core.clear(id.block_offset, id.block_end().unwrap())
+        .await
+        .unwrap();
+    let baseline = core.session_count();
+    let server = server(core.clone(), Duration::from_secs(5)).await;
+    let mut client = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(
+        SOCKET,
+        client.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\nRange: bytes=1-\r\n\r\n",
+                path(&core, &id, "video/mp4")
+            )
+            .as_bytes(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    until("opening request", SHORT, || server.active_streams() == 1).await;
+    server.close().await;
+    until("session cleanup", SHORT, || {
+        core.session_count() == baseline
+    })
+    .await;
+    drop(client);
+}

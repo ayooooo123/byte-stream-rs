@@ -41,6 +41,15 @@ while let Some(chunk) = s.next().await? {
 Not ported: the `anyPort` fallback (callers bind) and resolvers that return only a key (the
 resolver hands back an open session).
 
+## Deviations from npm
+
+- The HTTP server limits concurrent connections to 256, times out incomplete
+  headers and idle keep-alive connections, compares tokens in constant time,
+  sends `X-Content-Type-Options: nosniff`, and only accepts video, audio,
+  image, or `application/octet-stream` MIME types.
+- `ByteStream::open` validates blob ids against the core before requesting data.
+  A request bag cannot cancel a seek; abort the opening task to stop one.
+
 ## Tests
 
 `cargo test`; `cargo test -- --include-ignored` also runs `tests/server.rs` (needs `npm install` in

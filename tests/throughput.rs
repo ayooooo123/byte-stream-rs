@@ -251,6 +251,8 @@ async fn uncached_http(js: bool) {
     .unwrap();
     let _session = core.session(true);
     let client = swarm(&port, core.clone(), true).await;
+    // As JS apps do: without a findingPeers guard, an update before the first peer is `false`.
+    let _finding = core.finding_peers();
     timeout(Duration::from_secs(60), core.update(None))
         .await
         .unwrap()

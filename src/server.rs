@@ -18,22 +18,22 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use crate::{ByteStream, StreamOptions};
 use bytes::Bytes;
 use futures_util::stream::unfold;
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyperblobs::BlobId;
 use hypercore::{CoreError, RequestBag, Session};
 use hypercore_id_encoding::z32;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
-
-use crate::{ByteStream, StreamOptions};
 
 /// PearTube's default window: 96 MiB ahead of the HTTP cursor.
 pub const DEFAULT_WINDOW_BYTES: u64 = 96 * 1024 * 1024;
@@ -55,6 +55,7 @@ pub struct ServerOptions {
     /// Required `token=` query value; `None` serves without one.
     pub token: Option<String>,
     pub window_bytes: u64,
+    pub header_timeout: Duration,
 }
 
 impl Default for ServerOptions {
@@ -64,6 +65,7 @@ impl Default for ServerOptions {
         Self {
             token: Some(hex(&bytes)),
             window_bytes: DEFAULT_WINDOW_BYTES,
+            header_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -91,6 +93,12 @@ impl Active {
     }
 }
 
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Removes a request and cuts it off, in whatever state it reached.
 fn unregister(shared: &Shared, id: u64) {
     if let Some(mut a) = shared.streams.lock().unwrap().remove(&id) {
@@ -101,6 +109,7 @@ fn unregister(shared: &Shared, id: u64) {
 struct Shared {
     token: Option<String>,
     window_bytes: u64,
+    header_timeout: Duration,
     resolve: Resolve,
     next: AtomicU64,
     streams: Mutex<HashMap<u64, Active>>,
@@ -134,6 +143,7 @@ impl BlobServer {
         let shared = Arc::new(Shared {
             token: opts.token,
             window_bytes: opts.window_bytes,
+            header_timeout: opts.header_timeout,
             resolve,
             next: AtomicU64::new(0),
             streams: Mutex::new(HashMap::new()),
@@ -211,18 +221,24 @@ impl BlobServer {
 async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     // Dropped with the accept task on close, aborting every connection.
     let mut conns = JoinSet::new();
+    let permits = Arc::new(Semaphore::new(256));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let Ok((sock, _)) = accepted else { continue };
+                let Ok(permit) = permits.clone().acquire_owned().await else { return };
                 let _ = sock.set_nodelay(true);
                 let shared = shared.clone();
+                let header_timeout = shared.header_timeout;
                 conns.spawn(async move {
+                    let _permit = permit;
                     let svc = hyper::service::service_fn(move |req| {
                         let shared = shared.clone();
                         async move { Ok::<_, Infallible>(handle(shared, req).await) }
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(header_timeout)
                         .serve_connection(TokioIo::new(sock), svc)
                         .await;
                 });
@@ -321,7 +337,11 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Body> {
         _ => return cors(empty(StatusCode::METHOD_NOT_ALLOWED)),
     };
     let q = match decode_query(req.uri()) {
-        Some(q) if shared.token.is_none() || q.token == shared.token => q,
+        Some(q)
+            if shared.token.is_none() || token_eq(q.token.as_deref(), shared.token.as_deref()) =>
+        {
+            q
+        }
         _ => return cors(empty(StatusCode::NOT_FOUND)),
     };
     let range = req
@@ -342,6 +362,9 @@ async fn serve(
     head: bool,
     resolved: Resolved,
 ) -> Response<Body> {
+    if q.blob.fits(resolved.session.core()).is_err() {
+        return empty(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
     let total = q.blob.byte_length;
     let unsatisfiable = || {
         let mut res = empty(StatusCode::RANGE_NOT_SATISFIABLE);
@@ -404,13 +427,21 @@ async fn serve(
                 task: Some(opening),
             },
         );
+        let mut registered = OpeningRegistered {
+            shared: shared.clone(),
+            id,
+            active: true,
+        };
         let opened = tokio::select! {
             biased;
             _ = &mut aborted => None,
             opened = opened_rx => opened.ok(),
         };
         match opened {
-            Some(Ok(stream)) => body(shared, id, q.key, start, stream),
+            Some(Ok(stream)) => {
+                registered.active = false;
+                body(shared, id, q.key, start, stream)
+            }
             // Aborted while opening, or no such block: either way it is done.
             _ => {
                 unregister(&shared, id);
@@ -435,8 +466,12 @@ async fn serve(
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(&q.mime)
+        HeaderValue::from_str(safe_mime(&q.mime))
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
     );
     h.insert(header::CONTENT_LENGTH, hv(length.to_string()));
     res
@@ -444,6 +479,44 @@ async fn serve(
 
 fn hv(s: String) -> HeaderValue {
     HeaderValue::from_str(&s).expect("ascii header")
+}
+
+fn token_eq(left: Option<&str>, right: Option<&str>) -> bool {
+    let (Some(left), Some(right)) = (left, right) else {
+        return left.is_none() && right.is_none();
+    };
+    let mut diff = left.len() ^ right.len();
+    for i in 0..right.len() {
+        diff |= (left.as_bytes().get(i).copied().unwrap_or(0) ^ right.as_bytes()[i]) as usize;
+    }
+    diff == 0
+}
+
+fn safe_mime(mime: &str) -> &str {
+    if mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("image/")
+        || mime == "application/octet-stream"
+    {
+        mime
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Unregisters a request if its `serve` future is dropped while opening.
+struct OpeningRegistered {
+    shared: Arc<Shared>,
+    id: u64,
+    active: bool,
+}
+
+impl Drop for OpeningRegistered {
+    fn drop(&mut self) {
+        if self.active {
+            unregister(&self.shared, self.id);
+        }
+    }
 }
 
 /// Unregisters the stream however the body ends: finished, aborted, or
@@ -570,5 +643,11 @@ mod tests {
         assert!(parse_range("bytes=1-2,4-5").is_none());
         assert!(parse_range("items=1-2").is_none());
         assert!(parse_range("bytes=a-2").is_none());
+    }
+
+    #[test]
+    fn unsafe_mime_falls_back_to_octet_stream() {
+        assert_eq!(safe_mime("text/html"), "application/octet-stream");
+        assert_eq!(safe_mime("video/mp4"), "video/mp4");
     }
 }

@@ -224,6 +224,8 @@ async fn serves_js_blobs_over_udx_and_leaks_nothing_on_abort() {
     swarm.join(dk, client).await.unwrap();
     // Kept for the whole test: the last session closing would close the core.
     let session = core.session(true);
+    // As JS apps do: without a findingPeers guard, an update before the first peer is `false`.
+    let _finding = session.finding_peers();
     assert!(
         timeout(Duration::from_secs(60), session.update(None))
             .await
@@ -360,7 +362,9 @@ async fn serves_js_blobs_over_udx_and_leaks_nothing_on_abort() {
     // Hard cancel: cut the peer, drop the cached blocks, then abort 80 requests mid-flight.
     let _ = swarm.destroy().await;
     let (big, big_z) = &blobs[0];
-    core.clear(big.block_offset, big.block_end()).await.unwrap();
+    core.clear(big.block_offset, big.block_end().unwrap())
+        .await
+        .unwrap();
     let p = path(&key_z32, big_z, &token);
     let baseline_sessions = core.session_count();
     let mut socks = vec![];

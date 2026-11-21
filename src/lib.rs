@@ -62,25 +62,33 @@ pub struct ByteStream {
 impl ByteStream {
     /// `bag` cancels every block and range request this stream makes, from
     /// anywhere; dropping the stream only cancels them at its next poll.
+    ///
+    /// `seek` cannot use a request bag. Abort the task that is opening a
+    /// stream to end an open stalled in seek.
     pub async fn open(
         core: &Core,
         id: BlobId,
         opts: StreamOptions,
         bag: RequestBag,
     ) -> Result<Self, CoreError> {
+        id.fits(core)?;
         let session = core.session(opts.active);
         let start = opts.start;
         let remaining = id
             .byte_length
             .saturating_sub(start)
             .min(opts.length.unwrap_or(u64::MAX));
+        let block_end = id.block_end().expect("validated blob id");
+        let uniform_512 = id.byte_offset == 0
+            && id.block_length > 0
+            && id.byte_length.div_ceil(512 * 1024) == id.block_length;
         let mut s = Self {
             session,
             bag,
             index: id.block_offset,
             relative: 0,
             remaining,
-            block_end: id.block_end(),
+            block_end,
             read: 0,
             window: None,
         };
@@ -103,6 +111,8 @@ impl ByteStream {
         if opts.window_bytes > 0 && !s.session.writable() {
             let end_block = if start + remaining >= id.byte_length {
                 s.block_end
+            } else if uniform_512 {
+                (id.block_offset + (start + remaining).div_ceil(512 * 1024)).min(s.block_end)
             } else {
                 let last = id.byte_offset + start + remaining - 1;
                 match s.session.seek(last, true).await? {
@@ -190,5 +200,52 @@ impl ByteStream {
         self.read += 1;
         self.remaining -= block.len() as u64;
         Ok(Some(block))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypercore::CoreOptions;
+    use hypercore::crypto::KeyPair;
+    use hypercore::storage::Store;
+
+    #[tokio::test]
+    async fn uneven_blocks_seek_for_read_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let core = Core::open(
+            &store,
+            CoreOptions {
+                key_pair: Some(KeyPair::from_seed(&[7; 32])),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let blocks = [
+            Bytes::from(vec![1; 400 * 1024]),
+            Bytes::from(vec![2; 400 * 1024]),
+            Bytes::from(vec![3; 400 * 1024]),
+        ];
+        core.append(&blocks).await.unwrap();
+        let id = BlobId {
+            block_offset: 0,
+            block_length: 3,
+            byte_offset: 0,
+            byte_length: 3 * 400 * 1024,
+        };
+        let mut stream = ByteStream::open(
+            &core,
+            id,
+            StreamOptions {
+                start: 500 * 1024,
+                ..Default::default()
+            },
+            RequestBag::new(),
+        )
+        .await
+        .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first[0], 2);
     }
 }
