@@ -86,6 +86,55 @@ async fn read_headers(stream: TcpStream) -> io::Result<String> {
     Ok(String::from_utf8(raw).unwrap())
 }
 
+/// App `test/blob-server.test.js` (#827): a request whose key is still resolving when the
+/// server suspends gets 503, not a stream from a store that is closing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_resolving_when_the_server_suspends_gets_503() {
+    let (_dir, core, id) = blob().await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let resolve: Resolve = {
+        let (core, entered, gate) = (core.clone(), entered.clone(), gate.clone());
+        Arc::new(move |key| {
+            let session = (key == *core.key()).then(|| core.session(true));
+            let (entered, gate) = (entered.clone(), gate.clone());
+            Box::pin(async move {
+                entered.notify_one();
+                gate.notified().await;
+                session.map(|session| Resolved { session })
+            })
+        })
+    };
+    let server = BlobServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerOptions {
+            token: None,
+            ..Default::default()
+        },
+        resolve,
+    )
+    .await
+    .unwrap();
+    let request = format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", path(&core, &id, "video/mp4"));
+    let mut client = TcpStream::connect(server.local_addr()).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    timeout(SOCKET, entered.notified()).await.unwrap();
+    server.set_suspended(true);
+    gate.notify_one();
+    let head = timeout(SOCKET, read_headers(client)).await.unwrap().unwrap();
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert_eq!(server.active_streams(), 0);
+
+    server.set_suspended(false);
+    let mut client = TcpStream::connect(server.local_addr()).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    timeout(SOCKET, entered.notified()).await.unwrap();
+    gate.notify_one();
+    let head = timeout(SOCKET, read_headers(client)).await.unwrap().unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "resumed: {head}");
+    server.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnect_during_open_frees_the_request() {
     let (_dir, core, id) = blob().await;
