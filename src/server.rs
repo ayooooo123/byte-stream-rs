@@ -16,7 +16,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -114,6 +114,8 @@ struct Shared {
     next: AtomicU64,
     streams: Mutex<HashMap<u64, Active>>,
     progress: Mutex<HashMap<[u8; 32], u64>>,
+    /// JS `suspended`: requests get 503, also one still resolving when the suspend began.
+    suspended: AtomicBool,
 }
 
 pub struct BlobServer {
@@ -148,6 +150,7 @@ impl BlobServer {
             next: AtomicU64::new(0),
             streams: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
+            suspended: AtomicBool::new(false),
         });
         let accept = tokio::spawn(accept_loop(listener, shared.clone()));
         Ok(Self {
@@ -208,6 +211,12 @@ impl BlobServer {
             a.stop();
             false
         });
+    }
+
+    /// JS `suspend()` / `resume()`: while suspended every request, also one whose key was still
+    /// resolving when the suspend began, gets `503 Service Unavailable` instead of a stream.
+    pub fn set_suspended(&self, suspended: bool) {
+        self.shared.suspended.store(suspended, Ordering::SeqCst);
     }
 
     /// Stops accepting, drops every connection and stream.
@@ -349,7 +358,15 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Body> {
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_range);
-    let Some(resolved) = (shared.resolve)(q.key).await else {
+    if shared.suspended.load(Ordering::SeqCst) {
+        return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
+    }
+    let resolved = (shared.resolve)(q.key).await;
+    // The node may have suspended while the key resolved: its store is closing, so no stream.
+    if shared.suspended.load(Ordering::SeqCst) {
+        return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
+    }
+    let Some(resolved) = resolved else {
         return cors(empty(StatusCode::NOT_FOUND));
     };
     cors(serve(shared, q, range, head, resolved).await)
