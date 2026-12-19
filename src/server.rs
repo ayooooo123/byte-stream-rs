@@ -29,7 +29,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyperblobs::BlobId;
-use hypercore::{CoreError, RequestBag, Session};
+use hypercore::{Core, CoreError, RequestBag, Session};
 use hypercore_id_encoding::z32;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -81,7 +81,7 @@ struct Active {
     bag: RequestBag,
     abort: Option<oneshot::Sender<()>>,
     // Opening the stream, then pumping it: the task whose abort drops both.
-    task: Option<JoinHandle<()>>,
+    task: Option<(Core, JoinHandle<()>)>,
 }
 
 impl Active {
@@ -101,14 +101,15 @@ impl Active {
 
     /// Cancels every core request the stream waits on, ends an `open` still
     /// seeking, and drops the stream's session and window.
-    fn stop(&mut self) {
+    fn stop(&mut self) -> Option<(Core, JoinHandle<()>)> {
         self.bag.destroy("stream aborted");
         if let Some(abort) = self.abort.take() {
             let _ = abort.send(());
         }
-        if let Some(task) = self.task.take() {
+        if let Some((_, task)) = &self.task {
             task.abort();
         }
+        self.task.take()
     }
 }
 
@@ -237,15 +238,30 @@ impl BlobServer {
 
     /// Stop requests for blobs overlapping `[start, end)` on this core,
     /// including those still resolving their session. Other blobs keep streaming.
-    pub fn abort_span(&self, key: [u8; 32], start: u64, end: u64) {
+    pub async fn abort_span(&self, key: [u8; 32], start: u64, end: u64) {
         if start >= end {
             return;
         }
+        let mut tasks = Vec::new();
         self.shared.streams.lock().unwrap().retain(|_, request| {
-            request.end_block <= start
+            if request.end_block <= start
                 || request.start_block >= end
                 || request.keep_after_clear(key)
+            {
+                return true;
+            }
+            if let Some(task) = request.stop() {
+                tasks.push(task)
+            }
+            false
         });
+        // Joining drops every owned get/seek/range, queuing Cancel. The FIFO
+        // reply from each serving actor then fences commits already queued
+        // ahead of those cancellations. Never wait for unrelated demand to end.
+        for (core, task) in tasks {
+            let _ = task.await;
+            core.pending_requests().await;
+        }
     }
 
     /// JS `suspend()` / `resume()`: while suspended every request, also one whose key was still
@@ -503,9 +519,20 @@ async fn serve(
                 return empty(StatusCode::SERVICE_UNAVAILABLE);
             };
             let bag = request.bag.clone();
-            request.task = Some(tokio::spawn(async move {
-                let _ = opened_tx.send(ByteStream::open(&core, q.blob, opts, bag).await);
-            }));
+            let worker = shared.clone();
+            request.task = Some((
+                core.clone(),
+                tokio::spawn(async move {
+                    let Ok(stream) = ByteStream::open_inner(&core, q.blob, opts, bag, true).await
+                    else {
+                        return;
+                    };
+                    let (tx, rx) = mpsc::channel(FRAMES);
+                    if opened_tx.send(rx).is_ok() {
+                        pump(worker, tx, serving, start, stream).await;
+                    }
+                }),
+            ));
         }
         let opened = tokio::select! {
             biased;
@@ -513,9 +540,9 @@ async fn serve(
             opened = opened_rx => opened.ok(),
         };
         match opened {
-            Some(Ok(stream)) => {
+            Some(rx) => {
                 registered.active = false;
-                body(shared, id, serving, start, stream)
+                body(shared, id, rx)
             }
             // Aborted while opening, or no such block: either way it is done.
             _ => return empty(StatusCode::NOT_FOUND),
@@ -604,15 +631,7 @@ impl Drop for Registered {
     }
 }
 
-fn body(shared: Arc<Shared>, id: u64, key: [u8; 32], start: u64, stream: ByteStream) -> Body {
-    let (tx, rx) = mpsc::channel(FRAMES);
-    {
-        let mut streams = shared.streams.lock().unwrap();
-        let Some(active) = streams.get_mut(&id) else {
-            return Empty::new().map_err(|e| match e {}).boxed_unsync();
-        };
-        active.task = Some(tokio::spawn(pump(shared.clone(), tx, key, start, stream)));
-    }
+fn body(shared: Arc<Shared>, id: u64, rx: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>) -> Body {
     let frames = unfold(
         (rx, Registered { shared, id }),
         |(mut rx, reg)| async move { rx.recv().await.map(|f| (f, (rx, reg))) },
