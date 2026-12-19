@@ -32,7 +32,7 @@ use hyperblobs::BlobId;
 use hypercore::{Core, CoreError, RequestBag, Session};
 use hypercore_id_encoding::z32;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 /// PearTube's default window: 96 MiB ahead of the HTTP cursor.
@@ -82,6 +82,7 @@ struct Active {
     abort: Option<oneshot::Sender<()>>,
     // Opening the stream, then pumping it: the task whose abort drops both.
     task: Option<(Core, JoinHandle<()>)>,
+    draining: Option<watch::Receiver<()>>,
 }
 
 impl Active {
@@ -97,6 +98,27 @@ impl Active {
             self.cleared.insert(key);
         }
         true
+    }
+
+    // Keep ownership in the registry until the worker has dropped its GETs
+    // and ranges and the serving actor has processed their cancellations.
+    // Disconnect, concurrent clears and dropped abort futures share this fence.
+    fn drain(&mut self, shared: &Arc<Shared>, id: u64) -> Option<&watch::Receiver<()>> {
+        if self.draining.is_none() {
+            let (core, task) = self.stop()?;
+            let (done, wait) = watch::channel(());
+            self.draining = Some(wait);
+            let shared = Arc::downgrade(shared);
+            tokio::spawn(async move {
+                let _ = task.await;
+                core.pending_requests().await;
+                if let Some(shared) = shared.upgrade() {
+                    shared.streams.lock().unwrap().remove(&id);
+                }
+                drop(done);
+            });
+        }
+        self.draining.as_ref()
     }
 
     /// Cancels every core request the stream waits on, ends an `open` still
@@ -119,10 +141,12 @@ impl Drop for Active {
     }
 }
 
-/// Removes a request and cuts it off, in whatever state it reached.
-fn unregister(shared: &Shared, id: u64) {
-    if let Some(mut a) = shared.streams.lock().unwrap().remove(&id) {
-        a.stop();
+fn unregister(shared: &Arc<Shared>, id: u64) {
+    let mut streams = shared.streams.lock().unwrap();
+    if let Some(a) = streams.get_mut(&id)
+        && a.drain(shared, id).is_none()
+    {
+        streams.remove(&id);
     }
 }
 
@@ -205,7 +229,13 @@ impl BlobServer {
 
     /// Requests resolving, opening or streaming a body.
     pub fn active_streams(&self) -> usize {
-        self.shared.streams.lock().unwrap().len()
+        self.shared
+            .streams
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|a| a.draining.is_none())
+            .count()
     }
 
     /// Protect the requested key and its actual source from eviction.
@@ -213,6 +243,9 @@ impl BlobServer {
         let streams = self.shared.streams.lock().unwrap();
         let mut keys = HashSet::with_capacity(streams.len());
         for request in streams.values() {
+            if request.draining.is_some() {
+                continue;
+            }
             keys.insert(request.key);
             if let Some(key) = request.serving {
                 keys.insert(key);
@@ -231,8 +264,10 @@ impl BlobServer {
     /// sessions and windows dropped immediately; the sockets stay open.
     pub fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         let mut streams = self.shared.streams.lock().unwrap();
-        streams.retain(|_, a| {
-            except.is_some_and(|k| a.uses(k)) || only.is_some_and(|k| a.keep_after_clear(k))
+        streams.retain(|&id, a| {
+            except.is_some_and(|k| a.uses(k))
+                || only.is_some_and(|k| a.keep_after_clear(k))
+                || a.drain(&self.shared, id).is_some()
         });
     }
 
@@ -242,25 +277,22 @@ impl BlobServer {
         if start >= end {
             return;
         }
-        let mut tasks = Vec::new();
-        self.shared.streams.lock().unwrap().retain(|_, request| {
+        let mut fences = Vec::new();
+        self.shared.streams.lock().unwrap().retain(|&id, request| {
             if request.end_block <= start
                 || request.start_block >= end
                 || request.keep_after_clear(key)
             {
                 return true;
             }
-            if let Some(task) = request.stop() {
-                tasks.push(task)
-            }
-            false
+            let Some(fence) = request.drain(&self.shared, id) else {
+                return false;
+            };
+            fences.push(fence.clone());
+            true
         });
-        // Joining drops every owned get/seek/range, queuing Cancel. The FIFO
-        // reply from each serving actor then fences commits already queued
-        // ahead of those cancellations. Never wait for unrelated demand to end.
-        for (core, task) in tasks {
-            let _ = task.await;
-            core.pending_requests().await;
+        for mut fence in fences {
+            let _ = fence.changed().await;
         }
     }
 
@@ -436,6 +468,7 @@ async fn serve(
             bag: RequestBag::new(),
             abort: Some(abort),
             task: None,
+            draining: None,
         },
     );
     let mut registered = OpeningRegistered {

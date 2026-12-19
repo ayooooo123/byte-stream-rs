@@ -374,12 +374,47 @@ async fn abort_span_tracks_an_alternate_before_and_after_resolution() {
     server.close().await;
 }
 
-// Each source controls when its proof can be built. The reader's storage
-// worker holds the first commit so a second reply queues ahead of cancellation.
 #[test]
 fn abort_span_fences_an_already_connected_peer_reply() {
-    use protomux::{Mux, StreamInfo, memory};
+    check_queued_reply(Stop::Active)
+}
+
+#[test]
+fn abort_span_fences_a_disconnected_peer_reply() {
+    check_queued_reply(Stop::Disconnect)
+}
+
+#[test]
+fn abort_span_fences_a_previous_cancellation() {
+    check_queued_reply(Stop::Abort)
+}
+
+enum Stop {
+    Active,
+    Disconnect,
+    Abort,
+}
+
+// Each source controls when its proof can be built. The reader's storage
+// worker holds the first commit so a second reply queues ahead of cancellation.
+fn check_queued_reply(stop: Stop) {
+    use protomux::{FrameRead, Mux, StreamInfo, memory};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::runtime::Builder;
+
+    struct Observe(memory::MemoryReader, Arc<AtomicBool>, [u8; 4]);
+    impl FrameRead for Observe {
+        async fn read(&mut self) -> io::Result<Option<bytes::Bytes>> {
+            let frame = self.0.read().await?;
+            if frame
+                .as_ref()
+                .is_some_and(|f| f.windows(4).any(|w| w == self.2))
+            {
+                self.1.store(true, Ordering::Release);
+            }
+            Ok(frame)
+        }
+    }
 
     fn pause_worker() -> std::sync::mpsc::Sender<()> {
         let (release, gate) = std::sync::mpsc::channel();
@@ -408,7 +443,21 @@ fn abort_span_fences_an_already_connected_peer_reply() {
     };
     let (_da, pa, _ha, release_a) = a.block_on(source(3));
     let (_db, pb, _hb, release_b) = b.block_on(source(1));
+    let observed = Arc::new(AtomicBool::new(false));
+    let queued = Arc::new(tokio::sync::Notify::new());
     let receiver = Builder::new_current_thread()
+        // Only acknowledge the actual data frame after this single-thread
+        // executor has run the mux and forwarder to quiescence. The actor is
+        // then waiting on the first storage commit, with A in its mailbox.
+        .on_thread_park({
+            let observed = observed.clone();
+            let queued = queued.clone();
+            move || {
+                if observed.swap(false, Ordering::AcqRel) {
+                    queued.notify_one()
+                }
+            }
+        })
         .enable_all()
         .max_blocking_threads(1)
         .build()
@@ -443,12 +492,13 @@ fn abort_span_fences_an_already_connected_peer_reply() {
             .unwrap();
             (first, sock)
         };
-        let (first, mut selected) = prefix(film).await;
+        let (first, selected) = prefix(film).await;
+        let mut selected = Some(selected);
         let (other, mut retained) = prefix(sibling).await;
         assert_eq!(&first, b"abcd");
         assert_eq!(&other, b"ijkl");
 
-        let connect = |peer: &Core| {
+        let connect = |peer: &Core, payload| {
             let ((ar, aw), (br, bw)) = memory::duplex(64);
             let info = |is_initiator| StreamInfo {
                 is_initiator,
@@ -456,40 +506,50 @@ fn abort_span_fences_an_already_connected_peer_reply() {
                 remote_public_key: None,
             };
             let ma = Mux::new(ar, aw, info(true));
-            let mb = Mux::new(br, bw, info(false));
+            let mb = Mux::new(Observe(br, observed.clone(), payload), bw, info(false));
             peer.replicate(&ma);
             core.replicate(&mb);
             (ma, mb)
         };
-        let _a = connect(&pa);
-        let _b = connect(&pb);
-        let wait = async |inflight, processing| {
-            timeout(SOCKET, async {
-                loop {
-                    let stats = core.peer_stats();
-                    if stats.iter().map(|p| p.inflight).sum::<usize>() == inflight
-                        && stats.iter().map(|p| p.data_processing).sum::<usize>() == processing
-                    {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "expected {inflight} in flight and {processing} processing: {:?}",
-                    core.peer_stats()
-                )
-            });
-        };
-        wait(2, 0).await;
+        let _a = connect(&pa, *b"efgh");
+        let _b = connect(&pb, *b"mnop");
+        timeout(SOCKET, async {
+            while core.inflight_requests().await != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both blocks requested");
         let release_commit = pause_worker();
         release_b.send(()).unwrap();
-        wait(1, 1).await;
+        timeout(SOCKET, queued.notified())
+            .await
+            .expect("sibling commit entered");
         release_a.send(()).unwrap();
-        // Both replies reached the reader. A is still in the actor mailbox.
-        wait(1, 2).await;
+        timeout(SOCKET, queued.notified())
+            .await
+            .expect("selected reply queued");
+        match stop {
+            Stop::Active => (),
+            Stop::Disconnect => {
+                drop(selected.take());
+                timeout(SOCKET, async {
+                    while server.active_streams() != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("selected HTTP client disconnected");
+            }
+            Stop::Abort => {
+                let mut earlier = Box::pin(server.abort_span(*core.key(), 1, 2));
+                std::future::poll_fn(|cx| {
+                    assert!(earlier.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+        }
         // Block zero is also retained by a separate excerpt. Clear only the
         // unprotected suffix; its proof remains valid against the shared tree.
         let mut clear = Box::pin(async {
@@ -503,20 +563,22 @@ fn abort_span_fences_an_already_connected_peer_reply() {
         .await;
         release_commit.send(()).unwrap();
         timeout(SOCKET, clear).await.unwrap().unwrap();
-        wait(0, 0).await;
+        timeout(SOCKET, core.pending_requests()).await.unwrap();
         let mut rest = Vec::new();
         timeout(SOCKET, retained.read_to_end(&mut rest))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(&rest, b"mnop");
-        assert_eq!(
-            timeout(SOCKET, selected.read(&mut [0]))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
+        if let Some(mut selected) = selected {
+            assert_eq!(
+                timeout(SOCKET, selected.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
         assert!(core.has(0));
         let restored = core.count_local(1, 2);
         let (fresh, mut response) = prefix(film).await;
