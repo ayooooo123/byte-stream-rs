@@ -48,6 +48,11 @@ jobs:
           path: hypercore-storage-rs
       - uses: actions/checkout@v4
         with:
+          repository: ${{ github.repository_owner }}/tinyrocks-rs
+          ref: d33913211e0b3d7555bf5a57fe045dbdf58acf73
+          path: tinyrocks-rs
+      - uses: actions/checkout@v4
+        with:
           repository: ${{ github.repository_owner }}/hyperschema-rs
           path: hyperschema-rs
       - uses: dtolnay/rust-toolchain@stable

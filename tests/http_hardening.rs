@@ -91,6 +91,9 @@ async fn read_headers(stream: TcpStream) -> io::Result<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_resolving_when_the_server_suspends_gets_503() {
     let (_dir, core, id) = blob().await;
+    // Dropping the aborted resolver's last session permanently closes a
+    // standalone core. Keep the fixture open for the resumed request.
+    let _hold = core.session(true);
     let entered = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Notify::new());
     let resolve: Resolve = {
@@ -136,12 +139,397 @@ async fn a_request_resolving_when_the_server_suspends_gets_503() {
     client.write_all(request.as_bytes()).await.unwrap();
     timeout(SOCKET, entered.notified()).await.unwrap();
     gate.notify_one();
-    let head = timeout(SOCKET, read_headers(client))
+    let mut resumed = BufReader::new(client);
+    let mut head = String::new();
+    let mut bytes = [0; 8];
+    timeout(SOCKET, async {
+        while !head.ends_with("\r\n\r\n") && resumed.read_line(&mut head).await.unwrap() != 0 {}
+        assert!(head.starts_with("HTTP/1.1 200"), "resumed: {head}");
+        resumed.read_exact(&mut bytes).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(&bytes, b"abcdefgh");
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_span_cancels_resolution_without_interrupting_a_sibling_or_reopen() {
+    let (_dir, core, id) = blob().await;
+    let keep = core.session(true);
+    let other = Blobs::new(core.clone(), 4).put(b"ijklmnop").await.unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let resolve: Resolve = {
+        let gate = gate.clone();
+        let core = core.clone();
+        Arc::new(move |_| {
+            let session = core.session(true);
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                Some(Resolved { session })
+            })
+        })
+    };
+    let server = BlobServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerOptions {
+            token: None,
+            ..Default::default()
+        },
+        resolve,
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let request = |path: String| async move {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        sock.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        sock
+    };
+    let film = path(&core, &id, "video/mp4");
+    let mut a = request(film.clone()).await;
+    let mut b = request(path(&core, &other, "video/mp4")).await;
+    until("both requests resolving", SOCKET, || {
+        server.active_streams() == 2
+    })
+    .await;
+    server.abort_span(*core.key(), 1, 2).await;
+    let mut response = Vec::new();
+    timeout(SOCKET, a.read_to_end(&mut response))
         .await
         .unwrap()
         .unwrap();
-    assert!(head.starts_with("HTTP/1.1 200"), "resumed: {head}");
+    assert!(response.starts_with(b"HTTP/1.1 503"));
+    assert_eq!(server.active_streams(), 1);
+    gate.notify_one();
+    response.clear();
+    timeout(SOCKET, b.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with(b"ijklmnop"));
+    let mut next = request(film).await;
+    gate.notify_one();
+    response.clear();
+    timeout(SOCKET, next.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with(b"abcdefgh"));
+    until("all readers released", SOCKET, || {
+        server.active_streams() == 0
+    })
+    .await;
     server.close().await;
+    drop(keep);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_span_tracks_an_alternate_before_and_after_resolution() {
+    use protomux::{Mux, StreamInfo, memory};
+    let (_dir, core, film) = blob().await;
+    let sibling = Blobs::new(core.clone(), 4).put(b"ijklmnop").await.unwrap();
+    let (_peer_dir, peer, _) = blob().await;
+    Blobs::new(peer.clone(), 4).put(b"ijklmnop").await.unwrap();
+    let _hold = core.session(true);
+    let _source = peer.session(true);
+    let requested = [42; 32];
+    let actual = *core.key();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let resolve: Resolve = {
+        let gate = gate.clone();
+        let core = core.clone();
+        Arc::new(move |key| {
+            assert_eq!(key, requested);
+            let session = core.session(true);
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.acquire().await.unwrap().forget();
+                Some(Resolved { session })
+            })
+        })
+    };
+    let server = BlobServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerOptions {
+            token: None,
+            ..Default::default()
+        },
+        resolve,
+    )
+    .await
+    .unwrap();
+    let get = async |id| {
+        let mut sock = TcpStream::connect(server.local_addr()).await.unwrap();
+        let url = server.link(&requested, &id, "video/mp4");
+        sock.write_all(
+            format!("GET {url} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        sock
+    };
+    let mut pending = get(film).await;
+    let mut other = get(sibling).await;
+    until("two alternate lookups", SOCKET, || {
+        server.active_streams() == 2
+    })
+    .await;
+    server.abort_span(actual, 1, 2).await;
+    gate.add_permits(2);
+    let mut response = Vec::new();
+    timeout(SOCKET, pending.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 503"),
+        "a late alternate ignored the clear"
+    );
+    response.clear();
+    timeout(SOCKET, other.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with(b"ijklmnop"));
+
+    core.clear(1, 2).await.unwrap();
+    core.clear(3, 4).await.unwrap();
+    gate.add_permits(4);
+    let prefix = async |id| {
+        let mut sock = BufReader::new(get(id).await);
+        let mut first = [0; 4];
+        timeout(SOCKET, async {
+            let mut line = String::new();
+            while sock.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                line.clear()
+            }
+            sock.read_exact(&mut first).await.unwrap();
+        })
+        .await
+        .unwrap();
+        (first, sock)
+    };
+    let (a, mut by_request) = prefix(film).await;
+    assert_eq!(&a, b"abcd");
+    assert_eq!(
+        server.streaming_keys(),
+        [requested, actual].into_iter().collect()
+    );
+    assert!(!server.stream_progress().contains_key(&requested));
+    assert!(server.stream_progress().contains_key(&actual));
+    server.abort_span(requested, 0, 1).await;
+    assert_eq!(
+        timeout(SOCKET, by_request.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let (_, mut by_source) = prefix(film).await;
+    let (b, mut kept) = prefix(sibling).await;
+    assert_eq!(&b, b"ijkl");
+    server.abort_span(actual, 0, 2).await;
+    core.clear(0, 2).await.unwrap();
+    assert_eq!(
+        timeout(SOCKET, by_source.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    let ((ar, aw), (br, bw)) = memory::duplex(64);
+    let info = |is_initiator| StreamInfo {
+        is_initiator,
+        handshake_hash: Some([7u8; 64]),
+        remote_public_key: None,
+    };
+    let ma = Mux::new(ar, aw, info(true));
+    let mb = Mux::new(br, bw, info(false));
+    peer.replicate(&ma);
+    core.replicate(&mb);
+    response.clear();
+    timeout(SOCKET, kept.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response, b"mnop");
+    assert_eq!(
+        core.count_local(0, 2),
+        0,
+        "the discarded film was fetched again"
+    );
+    response.clear();
+    timeout(SOCKET, get(film).await.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with(b"abcdefgh"));
+    server.close().await;
+}
+
+// Each source controls when its proof can be built. The reader's storage
+// worker holds the first commit so a second reply queues ahead of cancellation.
+#[test]
+fn abort_span_fences_an_already_connected_peer_reply() {
+    use protomux::{Mux, StreamInfo, memory};
+    use tokio::runtime::Builder;
+
+    fn pause_worker() -> std::sync::mpsc::Sender<()> {
+        let (release, gate) = std::sync::mpsc::channel();
+        tokio::task::spawn_blocking(move || {
+            let _ = gate.recv();
+        });
+        release
+    }
+    let runtime = || {
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let a = runtime();
+    let b = runtime();
+    let source = async |missing| {
+        let (dir, core, _) = blob().await;
+        Blobs::new(core.clone(), 4).put(b"ijklmnop").await.unwrap();
+        core.clear(missing, missing + 1).await.unwrap();
+        let held = core.session(true);
+        core.set_active(true);
+        (dir, core, held, pause_worker())
+    };
+    let (_da, pa, _ha, release_a) = a.block_on(source(3));
+    let (_db, pb, _hb, release_b) = b.block_on(source(1));
+    let receiver = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    receiver.block_on(async {
+        let (_dir, core, film) = blob().await;
+        let sibling = Blobs::new(core.clone(), 4).put(b"ijklmnop").await.unwrap();
+        core.clear(1, 2).await.unwrap();
+        core.clear(3, 4).await.unwrap();
+        let _hold = core.session(true);
+        let server = server(core.clone(), SOCKET).await;
+        let prefix = async |id| {
+            let mut socket = TcpStream::connect(server.local_addr()).await.unwrap();
+            let url = path(&core, &id, "video/mp4");
+            socket
+                .write_all(
+                    format!("GET {url} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut sock = BufReader::new(socket);
+            let mut first = [0; 4];
+            timeout(SOCKET, async {
+                let mut line = String::new();
+                while sock.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                    line.clear()
+                }
+                sock.read_exact(&mut first).await.unwrap();
+            })
+            .await
+            .unwrap();
+            (first, sock)
+        };
+        let (first, mut selected) = prefix(film).await;
+        let (other, mut retained) = prefix(sibling).await;
+        assert_eq!(&first, b"abcd");
+        assert_eq!(&other, b"ijkl");
+
+        let connect = |peer: &Core| {
+            let ((ar, aw), (br, bw)) = memory::duplex(64);
+            let info = |is_initiator| StreamInfo {
+                is_initiator,
+                handshake_hash: Some([7u8; 64]),
+                remote_public_key: None,
+            };
+            let ma = Mux::new(ar, aw, info(true));
+            let mb = Mux::new(br, bw, info(false));
+            peer.replicate(&ma);
+            core.replicate(&mb);
+            (ma, mb)
+        };
+        let _a = connect(&pa);
+        let _b = connect(&pb);
+        let wait = async |inflight, processing| {
+            timeout(SOCKET, async {
+                loop {
+                    let stats = core.peer_stats();
+                    if stats.iter().map(|p| p.inflight).sum::<usize>() == inflight
+                        && stats.iter().map(|p| p.data_processing).sum::<usize>() == processing
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "expected {inflight} in flight and {processing} processing: {:?}",
+                    core.peer_stats()
+                )
+            });
+        };
+        wait(2, 0).await;
+        let release_commit = pause_worker();
+        release_b.send(()).unwrap();
+        wait(1, 1).await;
+        release_a.send(()).unwrap();
+        // Both replies reached the reader. A is still in the actor mailbox.
+        wait(1, 2).await;
+        // Block zero is also retained by a separate excerpt. Clear only the
+        // unprotected suffix; its proof remains valid against the shared tree.
+        let mut clear = Box::pin(async {
+            server.abort_span(*core.key(), 1, 2).await;
+            core.clear(1, 2).await
+        });
+        std::future::poll_fn(|cx| {
+            assert!(clear.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release_commit.send(()).unwrap();
+        timeout(SOCKET, clear).await.unwrap().unwrap();
+        wait(0, 0).await;
+        let mut rest = Vec::new();
+        timeout(SOCKET, retained.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rest, b"mnop");
+        assert_eq!(
+            timeout(SOCKET, selected.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(core.has(0));
+        let restored = core.count_local(1, 2);
+        let (fresh, mut response) = prefix(film).await;
+        rest.clear();
+        timeout(SOCKET, response.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&fresh, b"abcd");
+        assert_eq!(&rest, b"efgh");
+        server.close().await;
+        assert_eq!(restored, 0, "a queued peer reply restored a cleared block");
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
