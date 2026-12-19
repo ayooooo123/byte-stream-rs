@@ -145,6 +145,82 @@ async fn a_request_resolving_when_the_server_suspends_gets_503() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn abort_span_cancels_resolution_without_interrupting_a_sibling_or_reopen() {
+    let (_dir, core, id) = blob().await;
+    let keep = core.session(true);
+    let other = Blobs::new(core.clone(), 4).put(b"ijklmnop").await.unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let resolve: Resolve = {
+        let gate = gate.clone();
+        let core = core.clone();
+        Arc::new(move |_| {
+            let session = core.session(true);
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                Some(Resolved { session })
+            })
+        })
+    };
+    let server = BlobServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerOptions {
+            token: None,
+            ..Default::default()
+        },
+        resolve,
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let request = |path: String| async move {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        sock.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        sock
+    };
+    let film = path(&core, &id, "video/mp4");
+    let mut a = request(film.clone()).await;
+    let mut b = request(path(&core, &other, "video/mp4")).await;
+    until("both requests resolving", SOCKET, || {
+        server.active_streams() == 2
+    })
+    .await;
+    server.abort_span(*core.key(), 1, 2);
+    let mut response = Vec::new();
+    timeout(SOCKET, a.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 503"));
+    assert_eq!(server.active_streams(), 1);
+    gate.notify_one();
+    response.clear();
+    timeout(SOCKET, b.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with(b"ijklmnop"));
+    let mut next = request(film).await;
+    gate.notify_one();
+    response.clear();
+    timeout(SOCKET, next.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with(b"abcdefgh"));
+    until("all readers released", SOCKET, || {
+        server.active_streams() == 0
+    })
+    .await;
+    server.close().await;
+    drop(keep);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn disconnect_during_open_frees_the_request() {
     let (_dir, core, id) = blob().await;
     core.clear(id.block_offset, id.block_end().unwrap())

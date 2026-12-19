@@ -73,6 +73,8 @@ impl Default for ServerOptions {
 /// One registered request: everything needed to cut it off without a poll.
 struct Active {
     key: [u8; 32],
+    start_block: u64,
+    end_block: u64,
     bag: RequestBag,
     abort: Option<oneshot::Sender<()>>,
     // Opening the stream, then pumping it: the task whose abort drops both.
@@ -210,6 +212,17 @@ impl BlobServer {
             }
             a.stop();
             false
+        });
+    }
+
+    /// Stop requests for blobs overlapping `[start, end)` on this core,
+    /// including those still resolving their session. Other blobs keep streaming.
+    pub fn abort_span(&self, key: [u8; 32], start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        self.shared.streams.lock().unwrap().retain(|_, request| {
+            request.key != key || request.end_block <= start || request.start_block >= end
         });
     }
 
@@ -361,15 +374,7 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Body> {
     if shared.suspended.load(Ordering::SeqCst) {
         return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
     }
-    let resolved = (shared.resolve)(q.key).await;
-    // The node may have suspended while the key resolved: its store is closing, so no stream.
-    if shared.suspended.load(Ordering::SeqCst) {
-        return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
-    }
-    let Some(resolved) = resolved else {
-        return cors(empty(StatusCode::NOT_FOUND));
-    };
-    cors(serve(shared, q, range, head, resolved).await)
+    cors(serve(shared, q, range, head).await)
 }
 
 async fn serve(
@@ -377,8 +382,38 @@ async fn serve(
     q: Query,
     range: Option<RangeSpec>,
     head: bool,
-    resolved: Resolved,
 ) -> Response<Body> {
+    // Register before the first await. A clear while the key resolves must
+    // not let this request start fetching the deleted blocks afterwards.
+    let id = shared.next.fetch_add(1, Ordering::Relaxed);
+    let (abort, mut aborted) = oneshot::channel();
+    shared.streams.lock().unwrap().insert(
+        id,
+        Active {
+            key: q.key,
+            start_block: q.blob.block_offset,
+            end_block: q.blob.block_offset.saturating_add(q.blob.block_length),
+            bag: RequestBag::new(),
+            abort: Some(abort),
+            task: None,
+        },
+    );
+    let mut registered = OpeningRegistered {
+        shared: shared.clone(),
+        id,
+        active: true,
+    };
+    let resolved = tokio::select! {
+        biased;
+        _=&mut aborted=>return empty(StatusCode::SERVICE_UNAVAILABLE),
+        resolved=(shared.resolve)(q.key)=>resolved,
+    };
+    if shared.suspended.load(Ordering::SeqCst) {
+        return empty(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let Some(resolved) = resolved else {
+        return empty(StatusCode::NOT_FOUND);
+    };
     if q.blob.fits(resolved.session.core()).is_err() {
         return empty(StatusCode::RANGE_NOT_SATISFIABLE);
     }
@@ -422,33 +457,18 @@ async fn serve(
             window_bytes,
             active,
         };
-        // Registered before the stream opens, so an abort reaches a request
-        // still waiting for peers inside `open`: `stop` aborts the opening task.
-        let id = shared.next.fetch_add(1, Ordering::Relaxed);
-        let bag = RequestBag::new();
-        let (abort, mut aborted) = oneshot::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
         let core = resolved.session.core().clone();
-        let opening = tokio::spawn({
-            let bag = bag.clone();
-            async move {
+        {
+            let mut streams = shared.streams.lock().unwrap();
+            let Some(request) = streams.get_mut(&id) else {
+                return empty(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            let bag = request.bag.clone();
+            request.task = Some(tokio::spawn(async move {
                 let _ = opened_tx.send(ByteStream::open(&core, q.blob, opts, bag).await);
-            }
-        });
-        shared.streams.lock().unwrap().insert(
-            id,
-            Active {
-                key: q.key,
-                bag,
-                abort: Some(abort),
-                task: Some(opening),
-            },
-        );
-        let mut registered = OpeningRegistered {
-            shared: shared.clone(),
-            id,
-            active: true,
-        };
+            }));
+        }
         let opened = tokio::select! {
             biased;
             _ = &mut aborted => None,
@@ -460,10 +480,7 @@ async fn serve(
                 body(shared, id, q.key, start, stream)
             }
             // Aborted while opening, or no such block: either way it is done.
-            _ => {
-                unregister(&shared, id);
-                return empty(StatusCode::NOT_FOUND);
-            }
+            _ => return empty(StatusCode::NOT_FOUND),
         }
     };
 
@@ -551,14 +568,12 @@ impl Drop for Registered {
 
 fn body(shared: Arc<Shared>, id: u64, key: [u8; 32], start: u64, stream: ByteStream) -> Body {
     let (tx, rx) = mpsc::channel(FRAMES);
-    let pump = tokio::spawn(pump(shared.clone(), tx, key, start, stream));
-    match shared.streams.lock().unwrap().get_mut(&id) {
-        Some(active) => active.task = Some(pump),
-        // Aborted while opening: a body that feeds nothing must fetch nothing.
-        None => {
-            pump.abort();
+    {
+        let mut streams = shared.streams.lock().unwrap();
+        let Some(active) = streams.get_mut(&id) else {
             return Empty::new().map_err(|e| match e {}).boxed_unsync();
-        }
+        };
+        active.task = Some(tokio::spawn(pump(shared.clone(), tx, key, start, stream)));
     }
     let frames = unfold(
         (rx, Registered { shared, id }),
