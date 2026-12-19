@@ -73,6 +73,9 @@ impl Default for ServerOptions {
 /// One registered request: everything needed to cut it off without a poll.
 struct Active {
     key: [u8; 32],
+    serving: Option<[u8; 32]>,
+    // Only overlapping clears occurring while this request is resolving.
+    cleared: HashSet<[u8; 32]>,
     start_block: u64,
     end_block: u64,
     bag: RequestBag,
@@ -82,6 +85,20 @@ struct Active {
 }
 
 impl Active {
+    fn uses(&self, key: [u8; 32]) -> bool {
+        self.key == key || self.serving == Some(key)
+    }
+
+    fn keep_after_clear(&mut self, key: [u8; 32]) -> bool {
+        if self.uses(key) {
+            return false;
+        }
+        if self.serving.is_none() {
+            self.cleared.insert(key);
+        }
+        true
+    }
+
     /// Cancels every core request the stream waits on, ends an `open` still
     /// seeking, and drops the stream's session and window.
     fn stop(&mut self) {
@@ -185,15 +202,22 @@ impl BlobServer {
         )
     }
 
-    /// Responses currently streaming a body.
+    /// Requests resolving, opening or streaming a body.
     pub fn active_streams(&self) -> usize {
         self.shared.streams.lock().unwrap().len()
     }
 
-    /// Keys with a body in flight: a cache must not evict these.
+    /// Protect the requested key and its actual source from eviction.
     pub fn streaming_keys(&self) -> HashSet<[u8; 32]> {
         let streams = self.shared.streams.lock().unwrap();
-        streams.values().map(|a| a.key).collect()
+        let mut keys = HashSet::with_capacity(streams.len());
+        for request in streams.values() {
+            keys.insert(request.key);
+            if let Some(key) = request.serving {
+                keys.insert(key);
+            }
+        }
+        keys
     }
 
     /// Farthest byte served per key.
@@ -207,11 +231,7 @@ impl BlobServer {
     pub fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         let mut streams = self.shared.streams.lock().unwrap();
         streams.retain(|_, a| {
-            if only.is_some_and(|k| k != a.key) || except == Some(a.key) {
-                return true;
-            }
-            a.stop();
-            false
+            except.is_some_and(|k| a.uses(k)) || only.is_some_and(|k| a.keep_after_clear(k))
         });
     }
 
@@ -222,7 +242,9 @@ impl BlobServer {
             return;
         }
         self.shared.streams.lock().unwrap().retain(|_, request| {
-            request.key != key || request.end_block <= start || request.start_block >= end
+            request.end_block <= start
+                || request.start_block >= end
+                || request.keep_after_clear(key)
         });
     }
 
@@ -391,6 +413,8 @@ async fn serve(
         id,
         Active {
             key: q.key,
+            serving: None,
+            cleared: HashSet::new(),
             start_block: q.blob.block_offset,
             end_block: q.blob.block_offset.saturating_add(q.blob.block_length),
             bag: RequestBag::new(),
@@ -414,6 +438,20 @@ async fn serve(
     let Some(resolved) = resolved else {
         return empty(StatusCode::NOT_FOUND);
     };
+    let serving = *resolved.session.core().key();
+    {
+        let mut streams = shared.streams.lock().unwrap();
+        let Some(request) = streams.get_mut(&id) else {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        // The resolver can return a different core, but ByteStream always
+        // opens q.blob. Admit its exact span under the same lock as clears.
+        if request.cleared.contains(&serving) {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        request.cleared = HashSet::new();
+        request.serving = Some(serving);
+    }
     if q.blob.fits(resolved.session.core()).is_err() {
         return empty(StatusCode::RANGE_NOT_SATISFIABLE);
     }
@@ -477,7 +515,7 @@ async fn serve(
         match opened {
             Some(Ok(stream)) => {
                 registered.active = false;
-                body(shared, id, q.key, start, stream)
+                body(shared, id, serving, start, stream)
             }
             // Aborted while opening, or no such block: either way it is done.
             _ => return empty(StatusCode::NOT_FOUND),

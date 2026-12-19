@@ -221,6 +221,151 @@ async fn abort_span_cancels_resolution_without_interrupting_a_sibling_or_reopen(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn abort_span_tracks_an_alternate_before_and_after_resolution() {
+    use protomux::{Mux, StreamInfo, memory};
+    let (_dir, core, film) = blob().await;
+    let sibling = Blobs::new(core.clone(), 4).put(b"ijklmnop").await.unwrap();
+    let (_peer_dir, peer, _) = blob().await;
+    Blobs::new(peer.clone(), 4).put(b"ijklmnop").await.unwrap();
+    let _hold = core.session(true);
+    let _source = peer.session(true);
+    let requested = [42; 32];
+    let actual = *core.key();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let resolve: Resolve = {
+        let gate = gate.clone();
+        let core = core.clone();
+        Arc::new(move |key| {
+            assert_eq!(key, requested);
+            let session = core.session(true);
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.acquire().await.unwrap().forget();
+                Some(Resolved { session })
+            })
+        })
+    };
+    let server = BlobServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerOptions {
+            token: None,
+            ..Default::default()
+        },
+        resolve,
+    )
+    .await
+    .unwrap();
+    let get = async |id| {
+        let mut sock = TcpStream::connect(server.local_addr()).await.unwrap();
+        let url = server.link(&requested, &id, "video/mp4");
+        sock.write_all(
+            format!("GET {url} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        sock
+    };
+    let mut pending = get(film).await;
+    let mut other = get(sibling).await;
+    until("two alternate lookups", SOCKET, || {
+        server.active_streams() == 2
+    })
+    .await;
+    server.abort_span(actual, 1, 2);
+    gate.add_permits(2);
+    let mut response = Vec::new();
+    timeout(SOCKET, pending.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 503"),
+        "a late alternate ignored the clear"
+    );
+    response.clear();
+    timeout(SOCKET, other.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with(b"ijklmnop"));
+
+    core.clear(1, 2).await.unwrap();
+    core.clear(3, 4).await.unwrap();
+    gate.add_permits(4);
+    let prefix = async |id| {
+        let mut sock = BufReader::new(get(id).await);
+        let mut first = [0; 4];
+        timeout(SOCKET, async {
+            let mut line = String::new();
+            while sock.read_line(&mut line).await.unwrap() > 0 && line != "\r\n" {
+                line.clear()
+            }
+            sock.read_exact(&mut first).await.unwrap();
+        })
+        .await
+        .unwrap();
+        (first, sock)
+    };
+    let (a, mut by_request) = prefix(film).await;
+    assert_eq!(&a, b"abcd");
+    assert_eq!(
+        server.streaming_keys(),
+        [requested, actual].into_iter().collect()
+    );
+    assert!(!server.stream_progress().contains_key(&requested));
+    assert!(server.stream_progress().contains_key(&actual));
+    server.abort_span(requested, 0, 1);
+    assert_eq!(
+        timeout(SOCKET, by_request.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let (_, mut by_source) = prefix(film).await;
+    let (b, mut kept) = prefix(sibling).await;
+    assert_eq!(&b, b"ijkl");
+    server.abort_span(actual, 0, 2);
+    core.clear(0, 2).await.unwrap();
+    assert_eq!(
+        timeout(SOCKET, by_source.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    let ((ar, aw), (br, bw)) = memory::duplex(64);
+    let info = |is_initiator| StreamInfo {
+        is_initiator,
+        handshake_hash: Some([7u8; 64]),
+        remote_public_key: None,
+    };
+    let ma = Mux::new(ar, aw, info(true));
+    let mb = Mux::new(br, bw, info(false));
+    peer.replicate(&ma);
+    core.replicate(&mb);
+    response.clear();
+    timeout(SOCKET, kept.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response, b"mnop");
+    assert_eq!(
+        core.count_local(0, 2),
+        0,
+        "the discarded film was fetched again"
+    );
+    response.clear();
+    timeout(SOCKET, get(film).await.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with(b"abcdefgh"));
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn disconnect_during_open_frees_the_request() {
     let (_dir, core, id) = blob().await;
     core.clear(id.block_offset, id.block_end().unwrap())
