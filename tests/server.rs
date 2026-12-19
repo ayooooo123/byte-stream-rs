@@ -482,7 +482,13 @@ async fn abort_stops_only_the_given_key() {
     }
     assert_eq!(server.active_streams(), 2);
 
-    server.abort_streams(Some(ka), None);
+    // A synchronous host may cancel playback from outside the server runtime.
+    let server = std::thread::spawn(move || {
+        server.abort_streams(Some(ka), None);
+        server
+    })
+    .join()
+    .expect("off-runtime cancellation");
     assert_eq!(server.streaming_keys(), HashSet::from([kb]));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {

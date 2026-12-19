@@ -108,11 +108,11 @@ impl Active {
             let (core, task) = self.stop()?;
             let (done, wait) = watch::channel(());
             self.draining = Some(wait);
-            let shared = Arc::downgrade(shared);
-            tokio::spawn(async move {
+            let weak = Arc::downgrade(shared);
+            shared.runtime.spawn(async move {
                 let _ = task.await;
                 core.pending_requests().await;
-                if let Some(shared) = shared.upgrade() {
+                if let Some(shared) = weak.upgrade() {
                     shared.streams.lock().unwrap().remove(&id);
                 }
                 drop(done);
@@ -151,6 +151,7 @@ fn unregister(shared: &Arc<Shared>, id: u64) {
 }
 
 struct Shared {
+    runtime: tokio::runtime::Handle,
     token: Option<String>,
     window_bytes: u64,
     header_timeout: Duration,
@@ -187,6 +188,7 @@ impl BlobServer {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
+            runtime: tokio::runtime::Handle::current(),
             token: opts.token,
             window_bytes: opts.window_bytes,
             header_timeout: opts.header_timeout,
