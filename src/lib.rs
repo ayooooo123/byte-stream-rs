@@ -21,7 +21,7 @@ pub struct StreamOptions {
     /// Bytes to read; `None`: to the end of the blob.
     pub length: Option<u64>,
     /// Bytes to keep requested ahead of the reader; 0 turns prefetch off.
-    /// Writable cores never prefetch.
+    /// A range whose blocks are all here never prefetches.
     pub window_bytes: u64,
     /// Whether the stream's session counts as an active session.
     pub active: bool,
@@ -108,7 +108,7 @@ impl ByteStream {
             s.index = index;
             s.relative = relative as usize;
         }
-        if opts.window_bytes > 0 && !s.session.writable() {
+        if opts.window_bytes > 0 {
             let end_block = if start + remaining >= id.byte_length {
                 s.block_end
             } else if uniform_512 {
@@ -120,6 +120,11 @@ impl ByteStream {
                     None => s.block_end,
                 }
             };
+            // Whether the blocks are here decides it, not whether the core is writable: a core this
+            // device wrote and then freed keeps its key pair with none of its blocks.
+            if core.has_range(s.index, end_block) {
+                return Ok(s);
+            }
             // Same sizing as PearTube's blob server: blocks of the blob's mean size, at least 4 KiB.
             let mean = id.byte_length.div_ceil(id.block_length.max(1)).max(4096);
             let blocks = opts.window_bytes.div_ceil(mean).max(16);
