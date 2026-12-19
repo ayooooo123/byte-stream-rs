@@ -115,13 +115,19 @@ async fn a_request_resolving_when_the_server_suspends_gets_503() {
     )
     .await
     .unwrap();
-    let request = format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", path(&core, &id, "video/mp4"));
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: x\r\n\r\n",
+        path(&core, &id, "video/mp4")
+    );
     let mut client = TcpStream::connect(server.local_addr()).await.unwrap();
     client.write_all(request.as_bytes()).await.unwrap();
     timeout(SOCKET, entered.notified()).await.unwrap();
     server.set_suspended(true);
     gate.notify_one();
-    let head = timeout(SOCKET, read_headers(client)).await.unwrap().unwrap();
+    let head = timeout(SOCKET, read_headers(client))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(head.starts_with("HTTP/1.1 503"), "{head}");
     assert_eq!(server.active_streams(), 0);
 
@@ -130,7 +136,10 @@ async fn a_request_resolving_when_the_server_suspends_gets_503() {
     client.write_all(request.as_bytes()).await.unwrap();
     timeout(SOCKET, entered.notified()).await.unwrap();
     gate.notify_one();
-    let head = timeout(SOCKET, read_headers(client)).await.unwrap().unwrap();
+    let head = timeout(SOCKET, read_headers(client))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(head.starts_with("HTTP/1.1 200"), "resumed: {head}");
     server.close().await;
 }
