@@ -162,10 +162,16 @@ async fn a_freed_writable_core_prefetches_and_a_whole_range_does_not() {
         active: true,
     };
 
+    // Kept alive: with no other session the physical core would close.
+    let _writer_held = writer.session(true);
     let whole = ByteStream::open(&writer, id, opts.clone(), RequestBag::new())
         .await
         .unwrap();
-    assert_eq!(whole.window(), None, "a range whose blocks are all here prefetches nothing");
+    assert_eq!(
+        whole.window(),
+        None,
+        "a range whose blocks are all here prefetches nothing"
+    );
     drop(whole);
 
     let reader = Core::open(
@@ -197,7 +203,11 @@ async fn a_freed_writable_core_prefetches_and_a_whole_range_does_not() {
     let mut s = ByteStream::open(&writer, id, opts, RequestBag::new())
         .await
         .unwrap();
-    assert_eq!(s.window(), Some((0, 16)), "the freed core prefetches its window");
+    assert_eq!(
+        s.window(),
+        Some((0, 16)),
+        "the freed core prefetches its window"
+    );
     until("the window from the peer", || writer.has_range(0, 16)).await;
     let mut got = vec![];
     while let Some(chunk) = s.next().await.unwrap() {
