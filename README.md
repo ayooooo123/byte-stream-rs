@@ -18,12 +18,12 @@ while let Some(chunk) = s.next().await? {
 # Ok(()) }
 ```
 
-Requires Rust **1.90+** (2024 edition) and sibling checkouts (`../compact-encoding-rs`, `../hyperblobs-rs`, `../hypercore-id-encoding-rs`, `../hypercore-rs`, plus `../protomux-rs` and `../peeroxide` for tests).
+Requires Rust **1.90+** (2024 edition) and sibling checkouts (`../compact-encoding-rs`, `../hyperblobs-rs`, `../hypercore-id-encoding-rs`, `../hypercore-rs`, `../hypercore-storage-rs`, `../hyperschema-rs`, `../protomux-rs`, `../tinyrocks-rs`, plus `../peeroxide` for tests).
 
 ## How It Works
 
 - **Sliding window (`ByteStream`):** With `window_bytes > 0` on a non-writable core, one download range covers the blocks ahead of the reader. It refills from the reader's position when fewer than a quarter of its blocks remain ahead (at least 16 blocks, at least 8 ahead), registering the next range before cancelling the old one. `bag.destroy(reason)` cancels block and range requests immediately from anywhere; dropping the stream cancels them on its next poll and closes its session.
-- **HTTP Range server (`server::BlobServer`):** `BlobServer::bind(addr, opts, resolve)` serves `/?key=<z32|hex>&blob=<z32 blob id>&type=<mime>&token=<t>` with `200`/`206`/`416`, `HEAD`, CORS, and `Content-Security-Policy: sandbox`. Each request registers before opening, runs in a task owning one session and one window, and feeds hyper frames through a bounded 4-block channel (2 MiB for 512 KiB blocks; the 96 MiB download window prefetches into storage, not RAM). `abort_streams` cancels the bag, aborts the task, and drops the session and window immediately—even for paused clients. `streaming_keys` and `stream_progress` match the JS server's cache-eviction hooks. On macOS, accepted sockets inherit a 512 KiB send buffer to avoid repeated partial writes per block.
+- **HTTP Range server (`server::BlobServer`):** `BlobServer::bind(addr, opts, resolve)` serves `/?key=<z32|hex>&blob=<z32 blob id>&type=<mime>&token=<t>` with `200`/`206`/`416`, `HEAD`, CORS, and `Content-Security-Policy: sandbox`. Each request registers before opening, runs in a task owning one session and one window, and feeds hyper frames through a bounded 4-block channel (2 MiB for 512 KiB blocks; the 96 MiB download window prefetches into storage, not RAM). `abort_streams` cancels the bag, aborts the task, and drops the session and window immediately—even for paused clients; when the socket closes, hyper drops the body and with it the stream. `streaming_keys` and `stream_progress` match the JS server's cache-eviction hooks. On macOS, accepted sockets inherit a 512 KiB send buffer to avoid repeated partial writes per block.
 - **Not ported:** The `anyPort` fallback (callers bind their own address) and resolvers that return only a key (the resolver returns an open `Session` in `Resolved`).
 
 ## Deviations from npm
@@ -56,7 +56,11 @@ Measures cached Range serving (256 MiB core, 4 readers × 8 reads; tune with `ST
 | Uncached Rust→Rust (256 MiB, 4 workers, 96 MiB window) | 33.47 MiB/s | 63.92 | 287.6 MiB |
 | Uncached Rust→Rust (`STREAM_WINDOW_BYTES=0`, prefetch off) | 23.63 MiB/s | 61.32 | 240.3 MiB |
 
-Each client allocates 1 MiB; the server channel holds 4 shared `Bytes` blocks (no per-chunk payload copies). Disabling prefetch (`STREAM_WINDOW_BYTES=0`, uncached benchmarks only) cut throughput by 29%, so the 96 MiB window remains the default despite ~47 MiB extra RocksDB/replication RSS across both peers and the client.
+Measurement notes:
+
+- **CPU & RSS scope:** Cached CPU is combined server and client; uncached CPU includes the native HTTP client and server, and Rust→Rust also includes its in-process seeder. Cached peak RSS includes RocksDB, fixture creation, and client buffers (each client allocates 1 MiB); uncached Rust→Rust peak RSS includes both Rust peers and the HTTP client.
+- **Workers & buffers:** More workers improve this loopback workload's throughput, not its CPU efficiency; no extra pool is needed. The server channel holds 4 shared `Bytes` blocks (with up to 1 waiting to enter and 1 being sent, with no per-chunk payload copies). The 96 MiB window is a storage request range, not a second body buffer; no queue or window default was changed.
+- **Prefetch trade-off:** Disabling prefetch (`STREAM_WINDOW_BYTES=0`, uncached benchmarks only) cut throughput by 29%, so the 96 MiB window remains the default despite ~47 MiB extra RocksDB/replication process peak RSS.
 
 ## License
 
