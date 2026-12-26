@@ -91,6 +91,9 @@ async fn read_headers(stream: TcpStream) -> io::Result<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_resolving_when_the_server_suspends_gets_503() {
     let (_dir, core, id) = blob().await;
+    // This resolver reuses one core. Cancelling its last session would close
+    // the core before the next request, even while a Core clone still exists.
+    let _owner = core.session(false);
     let entered = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Notify::new());
     let resolve: Resolve = {
@@ -116,7 +119,7 @@ async fn a_request_resolving_when_the_server_suspends_gets_503() {
     .await
     .unwrap();
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
         path(&core, &id, "video/mp4")
     );
     let mut client = TcpStream::connect(server.local_addr()).await.unwrap();
@@ -136,11 +139,16 @@ async fn a_request_resolving_when_the_server_suspends_gets_503() {
     client.write_all(request.as_bytes()).await.unwrap();
     timeout(SOCKET, entered.notified()).await.unwrap();
     gate.notify_one();
-    let head = timeout(SOCKET, read_headers(client))
+    let mut response = String::new();
+    timeout(SOCKET, client.read_to_string(&mut response))
         .await
         .unwrap()
         .unwrap();
-    assert!(head.starts_with("HTTP/1.1 200"), "resumed: {head}");
+    assert!(response.starts_with("HTTP/1.1 200"), "resumed: {response}");
+    assert!(
+        response.ends_with("\r\n\r\nabcdefgh"),
+        "resumed: {response}"
+    );
     server.close().await;
 }
 
