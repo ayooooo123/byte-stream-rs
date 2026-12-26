@@ -21,7 +21,7 @@ pub struct StreamOptions {
     /// Bytes to read; `None`: to the end of the blob.
     pub length: Option<u64>,
     /// Bytes to keep requested ahead of the reader; 0 turns prefetch off.
-    /// Writable cores never prefetch.
+    /// Writable cores skip windows for fully local ranges.
     pub window_bytes: u64,
     /// Whether the stream's session counts as an active session.
     pub active: bool,
@@ -79,9 +79,6 @@ impl ByteStream {
             .saturating_sub(start)
             .min(opts.length.unwrap_or(u64::MAX));
         let block_end = id.block_end().expect("validated blob id");
-        let uniform_512 = id.byte_offset == 0
-            && id.block_length > 0
-            && id.byte_length.div_ceil(512 * 1024) == id.block_length;
         let mut s = Self {
             session,
             bag,
@@ -108,18 +105,22 @@ impl ByteStream {
             s.index = index;
             s.relative = relative as usize;
         }
-        if opts.window_bytes > 0 && !s.session.writable() {
+        if opts.window_bytes > 0 {
+            // Never wait for a peer just to size a window: a local prefix can be read offline.
             let end_block = if start + remaining >= id.byte_length {
                 s.block_end
-            } else if uniform_512 {
-                (id.block_offset + (start + remaining).div_ceil(512 * 1024)).min(s.block_end)
             } else {
                 let last = id.byte_offset + start + remaining - 1;
-                match s.session.seek(last, true).await? {
-                    Some((i, _)) => (i + 1).min(s.block_end),
-                    None => s.block_end,
-                }
+                let Some((i, _)) = s.session.seek(last, false).await? else {
+                    return Ok(s);
+                };
+                (i + 1).min(s.block_end)
             };
+            // A writer keeps its key pair after clearing blocks. Readers always register
+            // a known window, even if its blocks are already cached.
+            if s.session.writable() && core.has_range(s.index, end_block) {
+                return Ok(s);
+            }
             // Same sizing as PearTube's blob server: blocks of the blob's mean size, at least 4 KiB.
             let mean = id.byte_length.div_ceil(id.block_length.max(1)).max(4096);
             let blocks = opts.window_bytes.div_ceil(mean).max(16);
