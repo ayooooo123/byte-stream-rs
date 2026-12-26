@@ -45,6 +45,7 @@ struct Window {
     low_water: u64,
     dl_end: u64,
     range: Option<Range>,
+    task_owned: bool,
 }
 
 /// Yields the requested bytes as zero-copy slices of the core's blocks.
@@ -70,6 +71,18 @@ impl ByteStream {
         id: BlobId,
         opts: StreamOptions,
         bag: RequestBag,
+    ) -> Result<Self, CoreError> {
+        Self::open_inner(core, id, opts, bag, false).await
+    }
+
+    // HTTP joins the task that owns the stream before clearing storage. Keep
+    // its prefetch in that same future rather than a detached bag watcher.
+    async fn open_inner(
+        core: &Core,
+        id: BlobId,
+        opts: StreamOptions,
+        bag: RequestBag,
+        task_owned: bool,
     ) -> Result<Self, CoreError> {
         id.fits(core)?;
         let session = core.session(opts.active);
@@ -136,6 +149,7 @@ impl ByteStream {
                 low_water: 8.max(blocks - 8.max(blocks >> 2)),
                 dl_end: s.index,
                 range: None,
+                task_owned,
             });
             s.advance_window();
         }
@@ -167,14 +181,16 @@ impl ByteStream {
             return;
         }
         // Register the overlapping next window before the old one is cancelled.
-        let prev = w.range.replace(Box::pin(self.session.download_with_bag(
-            cur,
-            Some(next),
-            true,
-            self.bag.clone(),
-        )));
+        let range: Range = if w.task_owned {
+            Box::pin(self.session.download(cur, Some(next), true))
+        } else {
+            Box::pin(
+                self.session
+                    .download_with_bag(cur, Some(next), true, self.bag.clone()),
+            )
+        };
+        w.range = Some(range);
         w.dl_end = next;
-        drop(prev);
     }
 
     /// The next chunk, or `None` once the range is done.
