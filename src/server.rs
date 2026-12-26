@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use crate::Admission;
 use crate::{ByteStream, StreamOptions};
 use bytes::Bytes;
 use futures_util::stream::unfold;
@@ -111,6 +112,8 @@ struct Shared {
     window_bytes: u64,
     header_timeout: Duration,
     resolve: Resolve,
+    /// Installed by `bind_guarded`: gates every uncached demand read.
+    admission: Option<Admission>,
     next: AtomicU64,
     streams: Mutex<HashMap<u64, Active>>,
     progress: Mutex<HashMap<[u8; 32], u64>>,
@@ -126,6 +129,28 @@ pub struct BlobServer {
 
 impl BlobServer {
     pub async fn bind(addr: SocketAddr, opts: ServerOptions, resolve: Resolve) -> io::Result<Self> {
+        Self::bind_with(addr, opts, resolve, None).await
+    }
+
+    /// Like [`BlobServer::bind`], but installs a per-block admission policy:
+    /// every uncached demand read is consulted, speculative prefetch is off, and
+    /// a refusal fails closed for that download only, never for cached reads,
+    /// seeks or other streams.
+    pub async fn bind_guarded(
+        addr: SocketAddr,
+        opts: ServerOptions,
+        resolve: Resolve,
+        admission: Admission,
+    ) -> io::Result<Self> {
+        Self::bind_with(addr, opts, resolve, Some(admission)).await
+    }
+
+    async fn bind_with(
+        addr: SocketAddr,
+        opts: ServerOptions,
+        resolve: Resolve,
+        admission: Option<Admission>,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         let listener = {
             let socket = if addr.is_ipv4() {
@@ -147,6 +172,7 @@ impl BlobServer {
             window_bytes: opts.window_bytes,
             header_timeout: opts.header_timeout,
             resolve,
+            admission,
             next: AtomicU64::new(0),
             streams: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
@@ -411,7 +437,10 @@ async fn serve(
         Empty::new().map_err(|e| match e {}).boxed_unsync()
     } else {
         let active = resolved.session.is_active();
-        let window_bytes = if active && q.blob.block_length > 0 {
+        let admission = shared.admission.clone();
+        let guarded = admission.is_some();
+        // Guarded streams never prefetch: only admission-approved demand reads.
+        let window_bytes = if !guarded && active && q.blob.block_length > 0 {
             shared.window_bytes
         } else {
             0
@@ -431,8 +460,15 @@ async fn serve(
         let core = resolved.session.core().clone();
         let opening = tokio::spawn({
             let bag = bag.clone();
+            let admission = admission.clone();
             async move {
-                let _ = opened_tx.send(ByteStream::open(&core, q.blob, opts, bag).await);
+                let opened = match admission {
+                    Some(admission) => {
+                        ByteStream::open_guarded(&core, q.blob, opts, bag, admission).await
+                    }
+                    None => ByteStream::open(&core, q.blob, opts, bag).await,
+                };
+                let _ = opened_tx.send(opened);
             }
         });
         shared.streams.lock().unwrap().insert(
@@ -455,8 +491,14 @@ async fn serve(
             opened = opened_rx => opened.ok(),
         };
         match opened {
-            Some(Ok(stream)) => {
+            Some(Ok(mut stream)) => {
                 registered.active = false;
+                // Refuse before any response body: an uncached first block the
+                // policy denies answers 507, not a stream that fails later.
+                if guarded && stream.admit_next().is_err() {
+                    unregister(&shared, id);
+                    return empty(StatusCode::INSUFFICIENT_STORAGE);
+                }
                 body(shared, id, q.key, start, stream)
             }
             // Aborted while opening, or no such block: either way it is done.
@@ -591,7 +633,8 @@ async fn pump(
                 }
             }
             Ok(None) => return,
-            // Error out once: hyper then closes the connection.
+            // Error out once: hyper then closes the connection, so the response is
+            // short of its Content-Length and never looks complete.
             Err(e) => {
                 let _ = tx.send(Err(core_err(e))).await;
                 return;
