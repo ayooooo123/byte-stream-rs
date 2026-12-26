@@ -229,6 +229,70 @@ async fn a_request_opening_when_the_server_suspends_gets_503() {
     server.close().await;
 }
 
+/// A suspend cuts off a body already in flight: JS `suspend()` aborts its registered
+/// streams, so a request that is streaming when the suspend lands stops now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspend_cuts_off_a_body_already_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let core = Core::open(
+        &store,
+        CoreOptions {
+            key_pair: Some(KeyPair::from_seed(&[4; 32])),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Larger than the socket buffers, so the body cannot finish while unpolled.
+    let data = vec![7u8; 16 << 20];
+    let id = Blobs::new(core.clone(), 4096).put(&data).await.unwrap();
+    let server = server(core.clone(), Duration::from_secs(5)).await;
+    let mut client = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(
+        SOCKET,
+        client.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\n\r\n",
+                path(&core, &id, "video/mp4")
+            )
+            .as_bytes(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Read the headers only; the rest of the body backpressures the server.
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    timeout(SOCKET, async {
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(n > 0, "socket closed before the headers");
+            seen.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&seen).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&seen)
+    );
+    until("the body in flight", SOCKET, || {
+        server.active_streams() == 1
+    })
+    .await;
+    server.set_suspended(true);
+    until("the in-flight body cut off", SOCKET, || {
+        server.active_streams() == 0
+    })
+    .await;
+    server.close().await;
+}
+
 /// While suspended every request gets 503, including OPTIONS, an unsupported
 /// method, and a request the server would otherwise reject.
 #[tokio::test(flavor = "multi_thread")]
