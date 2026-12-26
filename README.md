@@ -18,8 +18,12 @@ while let Some(chunk) = s.next().await? {
 # Ok(()) }
 ```
 
-- **Sliding window**: with `window_bytes > 0` (and a core that isn't writable), one download range
-  covers the blocks just ahead of the reader. It refills from the reader's position when fewer
+- **Sliding window**: with `window_bytes > 0`, one download range covers the blocks just ahead
+  of the reader, unless every block of the read's range is already stored locally (whatever the
+  core's writability: a core this device wrote and then cleared keeps its key pair but none of
+  its blocks). The range ends at the block holding the last requested byte, from the blob's real
+  block boundaries; if that block is not resolvable from the local tree, the window fails closed
+  and prefetches nothing ahead. It refills from the reader's position when fewer
   than a quarter of its blocks remain ahead (PearTube's sizing: at least 16 blocks, at least 8
   ahead), registering the next range before the old one is cancelled. The stream's `RequestBag`
   cancels its block and range requests from anywhere (`bag.destroy(reason)`); dropping the stream

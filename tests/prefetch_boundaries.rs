@@ -93,6 +93,45 @@ async fn prefetch_window_stops_at_the_block_holding_the_last_byte() {
     );
 }
 
+/// A ranged read whose last byte is past the local tree must not prefetch the whole blob:
+/// the end block is unknown, so the window fails closed and requests nothing ahead.
+#[tokio::test]
+async fn an_unresolved_end_does_not_prefetch_the_whole_blob() {
+    // The writer holds a 64-block blob; the reader has the key and no local tree at all.
+    let data = vec![3u8; 64 * 4096];
+    let (_writer_dir, writer, id) = writable_blob(21, 4096, &data).await;
+    let reader_dir = tempfile::tempdir().unwrap();
+    let reader_store = Store::open(reader_dir.path()).unwrap();
+    let reader = Core::open(
+        &reader_store,
+        CoreOptions {
+            key: Some(*writer.key()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _hold = reader.session(true);
+    let stream = ByteStream::open(
+        &reader,
+        id,
+        StreamOptions {
+            start: 0,
+            length: Some(8 * 4096),
+            window_bytes: 1 << 20,
+            active: true,
+        },
+        RequestBag::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stream.window(),
+        None,
+        "an unresolved end must not prefetch past the read"
+    );
+}
+
+/// Opening does not wait on a peer to place the window's end: with blocks 2-3 cleared
 /// Opening does not wait on a peer to place the window's end: with blocks 2-3 cleared
 /// and no peers, the already-local first 8 KiB must still open and read.
 #[tokio::test]

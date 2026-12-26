@@ -115,7 +115,10 @@ impl ByteStream {
                 let last = id.byte_offset + start + remaining - 1;
                 match s.session.seek(last, false).await? {
                     Some((i, _)) => (i + 1).min(s.block_end),
-                    None => s.block_end,
+                    // The end byte is past the local tree, so its block is unknown and a
+                    // window could run to the whole blob. Fail closed: stop at the block the
+                    // read starts in, prefetching nothing past what the reader already has.
+                    None => s.index,
                 }
             };
             // Whether the blocks are here decides it, not whether the core is writable: a core this
