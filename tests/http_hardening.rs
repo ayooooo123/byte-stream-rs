@@ -86,7 +86,7 @@ async fn read_headers(stream: TcpStream) -> io::Result<String> {
     Ok(String::from_utf8(raw).unwrap())
 }
 
-/// App `test/blob-server.test.js` (#827): a request whose key is still resolving when the
+/// A request whose key is still resolving when the
 /// server suspends gets 503, not a stream from a store that is closing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_resolving_when_the_server_suspends_gets_503() {
