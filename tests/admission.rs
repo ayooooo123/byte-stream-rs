@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use byte_stream::server::{
@@ -331,35 +331,82 @@ async fn an_admitted_first_block_is_delivered() {
     server.close().await;
 }
 
-/// DENIED LATER MISS: after the first block is served, the policy refuses the
-/// next uncached block. The response fails closed and the peer is never asked
-/// for it: the writer logs zero requests for that block.
-#[tokio::test(flavor = "multi_thread")]
+/// DENIED LATER MISS: the policy holds block 1 until the client has read block 0
+/// off the wire, then refuses it. So the first block really was served, the
+/// response fails closed after it, and the peer is never asked for block 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_denied_miss_fails_closed_and_is_never_requested() {
     let h = setup(4).await;
-    let server = guarded_server(h.reader.clone(), policy(|index, _cost| index == 0)).await;
-    let target = path(&h.reader, &h.id, "video/mp4");
-    let reply = timeout(
-        Duration::from_secs(10),
-        get(server.local_addr(), &target, None),
+    let read = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate = read.clone();
+    let server = guarded_server(
+        h.reader.clone(),
+        policy(move |index, _cost| {
+            if index == 0 {
+                return true;
+            }
+            // Block 1 waits for the client to read block 0, then is refused.
+            let (lock, cond) = &*gate;
+            let waiting = lock.lock().unwrap();
+            let _ = cond.wait_timeout_while(waiting, Duration::from_secs(10), |done| !*done);
+            false
+        }),
     )
-    .await
-    .unwrap();
-    assert_eq!(reply.status, 200, "{:?}", reply.headers);
-    // Block 0 was fetched into the body, then the stream stopped short at the
-    // denial: the declared length is never met, so the response never looks
-    // complete. Hyper may close before flushing the block it already buffered,
-    // so the body is whatever prefix of block 0 reached the client.
+    .await;
+    let target = path(&h.reader, &h.id, "video/mp4");
+    let mut client = BufReader::new(TcpStream::connect(server.local_addr()).await.unwrap());
+    let request = format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n");
+    client
+        .get_mut()
+        .write_all(request.as_bytes())
+        .await
+        .unwrap();
+    let mut status = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = timeout(Duration::from_secs(10), client.read_until(b'\n', &mut line))
+            .await
+            .expect("no response headers")
+            .unwrap();
+        assert!(n > 0, "connection closed during the headers");
+        if status.is_empty() {
+            status.extend_from_slice(&line);
+        }
+        if line == b"\r\n" {
+            break;
+        }
+    }
+    let mut first = vec![0u8; BLOCK];
+    timeout(Duration::from_secs(10), client.read_exact(&mut first))
+        .await
+        .expect("the first block never arrived")
+        .unwrap();
     assert!(
-        block_bytes(&h, 0).starts_with(&reply.body),
-        "body is not a prefix of the first block: {} bytes",
-        reply.body.len()
+        status.starts_with(b"HTTP/1.1 200"),
+        "status: {:?}",
+        String::from_utf8_lossy(&status)
     );
+    assert_eq!(
+        first,
+        block_bytes(&h, 0),
+        "the first block was not delivered"
+    );
+    // Only now may the policy refuse block 1.
+    {
+        let (lock, cond) = &*read;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+    }
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(10), client.read_to_end(&mut rest))
+        .await
+        .expect("the response never ended")
+        .unwrap();
+    let delivered = BLOCK + rest.len();
     assert!(
-        reply.body.len() < reply.content_length(),
-        "body looked complete: {} of {}",
-        reply.body.len(),
-        reply.content_length()
+        delivered < BLOCK * 4,
+        "the response looked complete: {delivered} bytes"
     );
     // NO NETWORK DOWNLOAD: block 0 was asked for, block 1 never was.
     let requests = h.requests.lock().unwrap().clone();
@@ -368,20 +415,15 @@ async fn a_denied_miss_fails_closed_and_is_never_requested() {
         "writer was never asked for block 0: {requests:?}"
     );
     assert!(
-        h.reader.has(0),
-        "the admitted block was never fetched into the body"
-    );
-    assert!(
         !requests.contains(&1),
         "writer was asked for the denied block 1: {requests:?}"
     );
     assert!(!h.reader.has(1), "the denied block arrived locally");
     eprintln!(
-        "DENIED LATER MISS: served {} of {} declared bytes, peer block requests={:?}, has(0)={} has(1)={}",
-        reply.body.len(),
-        reply.content_length(),
+        "DENIED LATER MISS: delivered {} of {} declared bytes (block 0 whole), peer block requests={:?}, has(1)={}",
+        delivered,
+        BLOCK * 4,
         requests,
-        h.reader.has(0),
         h.reader.has(1)
     );
     server.close().await;
