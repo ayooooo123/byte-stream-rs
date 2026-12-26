@@ -346,9 +346,13 @@ async fn a_denied_miss_fails_closed_and_is_never_requested() {
                 return true;
             }
             // Block 1 waits for the client to read block 0, then is refused.
+            // The wait is a blocking one on a worker thread, so tell the
+            // runtime to keep the connection task going beside it.
             let (lock, cond) = &*gate;
-            let waiting = lock.lock().unwrap();
-            let _ = cond.wait_timeout_while(waiting, Duration::from_secs(10), |done| !*done);
+            tokio::task::block_in_place(|| {
+                let waiting = lock.lock().unwrap();
+                let _ = cond.wait_timeout_while(waiting, Duration::from_secs(10), |done| !*done);
+            });
             false
         }),
     )
