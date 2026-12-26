@@ -216,6 +216,9 @@ impl BlobServer {
     /// JS `suspend()` / `resume()`: while suspended every request, also one whose key was still
     /// resolving when the suspend began, gets `503 Service Unavailable` instead of a stream.
     pub fn set_suspended(&self, suspended: bool) {
+        // Ordered with stream registration under the same lock: a suspend that takes
+        // the lock before a request registers makes that request refuse to start.
+        let _streams = self.shared.streams.lock().unwrap();
         self.shared.suspended.store(suspended, Ordering::SeqCst);
     }
 
@@ -429,21 +432,30 @@ async fn serve(
         let (abort, mut aborted) = oneshot::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
         let core = resolved.session.core().clone();
-        let opening = tokio::spawn({
-            let bag = bag.clone();
-            async move {
-                let _ = opened_tx.send(ByteStream::open(&core, q.blob, opts, bag).await);
+        // Register under the same lock that `set_suspended` and `abort_streams` take,
+        // re-checking suspension inside it: a suspend that completed before this point
+        // cannot be followed by a new stream against the closing store.
+        {
+            let mut streams = shared.streams.lock().unwrap();
+            if shared.suspended.load(Ordering::SeqCst) {
+                return empty(StatusCode::SERVICE_UNAVAILABLE);
             }
-        });
-        shared.streams.lock().unwrap().insert(
-            id,
-            Active {
-                key: q.key,
-                bag,
-                abort: Some(abort),
-                task: Some(opening),
-            },
-        );
+            let opening = tokio::spawn({
+                let bag = bag.clone();
+                async move {
+                    let _ = opened_tx.send(ByteStream::open(&core, q.blob, opts, bag).await);
+                }
+            });
+            streams.insert(
+                id,
+                Active {
+                    key: q.key,
+                    bag,
+                    abort: Some(abort),
+                    task: Some(opening),
+                },
+            );
+        }
         let mut registered = OpeningRegistered {
             shared: shared.clone(),
             id,
