@@ -482,7 +482,7 @@ async fn handle(
 ) -> Response<Body> {
     // JS `suspend()`: while the node is suspended every request gets 503, whatever its
     // method or query, so this runs before the method and token checks.
-    let mut suspend = shared.suspend_epoch.subscribe();
+    let suspend = shared.suspend_epoch.subscribe();
     if shared.suspended.load(Ordering::SeqCst) {
         return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
     }
