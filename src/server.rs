@@ -221,10 +221,13 @@ impl BlobServer {
     /// query and also one whose key was still resolving when the suspend began, gets
     /// `503 Service Unavailable` instead of a stream. The epoch wakes a request that is
     /// already resolving or opening; it is not reset on resume, so that request keeps its 503.
+    /// Suspension interrupts: JS `suspend()` aborts its registered streams, so a body
+    /// already in flight is cut off now, not only the next request refused.
     pub fn set_suspended(&self, suspended: bool) {
         self.shared.suspended.store(suspended, Ordering::SeqCst);
         if suspended {
             self.shared.suspend_epoch.send_modify(|epoch| *epoch += 1);
+            self.abort_streams(None, None);
         }
     }
 
@@ -498,8 +501,8 @@ async fn serve(
             // Aborted while opening, or no such block: either way it is done.
             _ => {
                 unregister(&shared, id);
-                if suspended {
-                    // Suspended while opening: the open was cut off, so no stream.
+                // Suspended while opening, or aborted by that same suspend: no stream.
+                if suspended || shared.suspended.load(Ordering::SeqCst) {
                     return empty(StatusCode::SERVICE_UNAVAILABLE);
                 }
                 return empty(StatusCode::NOT_FOUND);
