@@ -116,7 +116,14 @@ struct Shared {
     progress: Mutex<HashMap<[u8; 32], u64>>,
     /// JS `suspended`: requests get 503, also one still resolving when the suspend began.
     suspended: AtomicBool,
+    /// Test-only pause between a request's last suspension check and its registration.
+    #[cfg(test)]
+    register_gate: Mutex<Option<RegisterGate>>,
 }
+
+/// Test-only pause point; see `Shared::register_gate`.
+#[cfg(test)]
+type RegisterGate = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 pub struct BlobServer {
     shared: Arc<Shared>,
@@ -151,6 +158,8 @@ impl BlobServer {
             streams: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
             suspended: AtomicBool::new(false),
+            #[cfg(test)]
+            register_gate: Mutex::new(None),
         });
         let accept = tokio::spawn(accept_loop(listener, shared.clone()));
         Ok(Self {
@@ -216,6 +225,9 @@ impl BlobServer {
     /// JS `suspend()` / `resume()`: while suspended every request, also one whose key was still
     /// resolving when the suspend began, gets `503 Service Unavailable` instead of a stream.
     pub fn set_suspended(&self, suspended: bool) {
+        // Ordered with stream registration under the same lock: a suspend that takes
+        // the lock before a request registers makes that request refuse to start.
+        let _streams = self.shared.streams.lock().unwrap();
         self.shared.suspended.store(suspended, Ordering::SeqCst);
     }
 
@@ -429,21 +441,37 @@ async fn serve(
         let (abort, mut aborted) = oneshot::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
         let core = resolved.session.core().clone();
-        let opening = tokio::spawn({
-            let bag = bag.clone();
-            async move {
-                let _ = opened_tx.send(ByteStream::open(&core, q.blob, opts, bag).await);
+        #[cfg(test)]
+        {
+            let gate = shared.register_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate().await;
             }
-        });
-        shared.streams.lock().unwrap().insert(
-            id,
-            Active {
-                key: q.key,
-                bag,
-                abort: Some(abort),
-                task: Some(opening),
-            },
-        );
+        }
+        // Register under the same lock that `set_suspended` and `abort_streams` take,
+        // re-checking suspension inside it: a suspend that completed before this point
+        // cannot be followed by a new stream against the closing store.
+        {
+            let mut streams = shared.streams.lock().unwrap();
+            if shared.suspended.load(Ordering::SeqCst) {
+                return empty(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let opening = tokio::spawn({
+                let bag = bag.clone();
+                async move {
+                    let _ = opened_tx.send(ByteStream::open(&core, q.blob, opts, bag).await);
+                }
+            });
+            streams.insert(
+                id,
+                Active {
+                    key: q.key,
+                    bag,
+                    abort: Some(abort),
+                    task: Some(opening),
+                },
+            );
+        }
         let mut registered = OpeningRegistered {
             shared: shared.clone(),
             id,
@@ -666,5 +694,93 @@ mod tests {
     fn unsafe_mime_falls_back_to_octet_stream() {
         assert_eq!(safe_mime("text/html"), "application/octet-stream");
         assert_eq!(safe_mime("video/mp4"), "video/mp4");
+    }
+
+    /// A suspend that lands after the request's last suspension check, but before it
+    /// registers, must still stop it: on the old code the check and the registration were
+    /// not atomic, so this request started a stream against the suspended node.
+    #[tokio::test]
+    async fn a_suspend_between_the_check_and_the_registration_stops_the_request() {
+        use hyperblobs::Blobs;
+        use hypercore::crypto::KeyPair;
+        use hypercore::storage::Store;
+        use hypercore::{Core, CoreOptions};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpStream;
+        use tokio::sync::Notify;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let core = Core::open(
+            &store,
+            CoreOptions {
+                key_pair: Some(KeyPair::from_seed(&[9; 32])),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let blob = Blobs::new(core.clone(), 4096)
+            .put(&vec![7u8; 3 * 4096])
+            .await
+            .unwrap();
+        let key = *core.key();
+        let resolve: Resolve = {
+            let core = core.clone();
+            Arc::new(move |k| {
+                let session = (k == key).then(|| core.session(true));
+                Box::pin(async move { session.map(|session| Resolved { session }) })
+            })
+        };
+        let server = BlobServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            ServerOptions::default(),
+            resolve,
+        )
+        .await
+        .unwrap();
+
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let gate: RegisterGate = {
+            let (entered, release) = (entered.clone(), release.clone());
+            Arc::new(move || {
+                let (entered, release) = (entered.clone(), release.clone());
+                let paused: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                });
+                paused
+            })
+        };
+        *server.shared.register_gate.lock().unwrap() = Some(gate);
+
+        let mut client = TcpStream::connect(server.local_addr()).await.unwrap();
+        let url = server.link(&key, &blob, "video/mp4");
+        let path = url
+            .strip_prefix(&format!("http://{}", server.local_addr()))
+            .unwrap();
+        client
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        // The request is now past its last suspension check, before it registers.
+        timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        server.set_suspended(true);
+        server.abort_streams(None, None);
+        release.notify_one();
+
+        let mut reader = BufReader::new(client);
+        let mut status = String::new();
+        timeout(Duration::from_secs(2), reader.read_line(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.starts_with("HTTP/1.1 503"),
+            "a suspended node served the request: {status}"
+        );
+        server.close().await;
     }
 }

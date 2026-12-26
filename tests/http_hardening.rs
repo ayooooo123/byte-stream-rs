@@ -91,6 +91,9 @@ async fn read_headers(stream: TcpStream) -> io::Result<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_resolving_when_the_server_suspends_gets_503() {
     let (_dir, core, id) = blob().await;
+    // Dropping the aborted resolver's last session permanently closes a
+    // standalone core. Keep the fixture open for the resumed request.
+    let _hold = core.session(true);
     let entered = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Notify::new());
     let resolve: Resolve = {
@@ -136,11 +139,17 @@ async fn a_request_resolving_when_the_server_suspends_gets_503() {
     client.write_all(request.as_bytes()).await.unwrap();
     timeout(SOCKET, entered.notified()).await.unwrap();
     gate.notify_one();
-    let head = timeout(SOCKET, read_headers(client))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(head.starts_with("HTTP/1.1 200"), "resumed: {head}");
+    let mut resumed = BufReader::new(client);
+    let mut head = String::new();
+    let mut bytes = [0; 8];
+    timeout(SOCKET, async {
+        while !head.ends_with("\r\n\r\n") && resumed.read_line(&mut head).await.unwrap() != 0 {}
+        assert!(head.starts_with("HTTP/1.1 200"), "resumed: {head}");
+        resumed.read_exact(&mut bytes).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(&bytes, b"abcdefgh");
     server.close().await;
 }
 
