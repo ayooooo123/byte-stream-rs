@@ -321,6 +321,9 @@ impl BlobServer {
     /// JS `suspend()` / `resume()`: while suspended every request, also one whose key was still
     /// resolving when the suspend began, gets `503 Service Unavailable` instead of a stream.
     pub fn set_suspended(&self, suspended: bool) {
+        // Ordered with stream registration under the same lock: a suspend that takes
+        // the lock before a request registers makes that request refuse to start.
+        let _streams = self.shared.streams.lock().unwrap();
         self.shared.suspended.store(suspended, Ordering::SeqCst);
     }
 
@@ -584,6 +587,11 @@ async fn serve(
         let core = resolved.session.core().clone();
         {
             let mut streams = shared.streams.lock().unwrap();
+            // A suspend that completed before this point cannot be followed by a new
+            // stream against the closing store.
+            if shared.suspended.load(Ordering::SeqCst) {
+                return empty(StatusCode::SERVICE_UNAVAILABLE);
+            }
             let Some(request) = streams.get_mut(&id) else {
                 return empty(StatusCode::SERVICE_UNAVAILABLE);
             };

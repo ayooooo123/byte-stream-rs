@@ -92,9 +92,6 @@ impl ByteStream {
             .saturating_sub(start)
             .min(opts.length.unwrap_or(u64::MAX));
         let block_end = id.block_end().expect("validated blob id");
-        let uniform_512 = id.byte_offset == 0
-            && id.block_length > 0
-            && id.byte_length.div_ceil(512 * 1024) == id.block_length;
         let mut s = Self {
             session,
             bag,
@@ -122,15 +119,19 @@ impl ByteStream {
             s.relative = relative as usize;
         }
         if opts.window_bytes > 0 {
+            // The block holding the last requested byte, from the actual block boundaries
+            // rather than a fixed block size. The seek does not wait for a peer, so opening
+            // never stalls on a byte past the local tree: a local prefix stays readable offline.
             let end_block = if start + remaining >= id.byte_length {
                 s.block_end
-            } else if uniform_512 {
-                (id.block_offset + (start + remaining).div_ceil(512 * 1024)).min(s.block_end)
             } else {
                 let last = id.byte_offset + start + remaining - 1;
-                match s.session.seek(last, true).await? {
+                match s.session.seek(last, false).await? {
                     Some((i, _)) => (i + 1).min(s.block_end),
-                    None => s.block_end,
+                    // The end byte is past the local tree, so its block is unknown and a
+                    // window could run to the whole blob. Fail closed: stop at the block the
+                    // read starts in, prefetching nothing past what the reader already has.
+                    None => s.index,
                 }
             };
             // Whether the blocks are here decides it, not whether the core is writable: a core this
