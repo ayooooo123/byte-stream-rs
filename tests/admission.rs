@@ -12,11 +12,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use byte_stream::server::{Admission, BlobServer, Resolve, Resolved, ServerOptions};
+use byte_stream::server::{
+    Admission, BlobServer, ReservedAdmission, Resolve, Resolved, ServerOptions,
+};
+use byte_stream::{ByteStream, InFlight, StreamOptions};
 use hyperblobs::{BlobId, Blobs};
 use hypercore::crypto::KeyPair;
 use hypercore::storage::Store;
-use hypercore::{Core, CoreOptions, GetOptions};
+use hypercore::{Core, CoreOptions, GetOptions, RequestBag};
 use hypercore_id_encoding::z32;
 use protomux::{FrameRead, Mux, StreamInfo, memory};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -182,6 +185,30 @@ async fn guarded_server(core: Core, admission: Admission) -> BlobServer {
     .unwrap()
 }
 
+/// A server whose policy also reserves each admitted block's cost in `in_flight`.
+async fn reserved_server(
+    core: Core,
+    admission: ReservedAdmission,
+    in_flight: InFlight,
+) -> BlobServer {
+    let resolve: Resolve = Arc::new(move |key| {
+        let session = (key == *core.key()).then(|| core.session(true));
+        Box::pin(async move { session.map(|session| Resolved { session }) })
+    });
+    BlobServer::bind_reserved(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerOptions {
+            token: None,
+            ..Default::default()
+        },
+        resolve,
+        admission,
+        in_flight,
+    )
+    .await
+    .unwrap()
+}
+
 struct Reply {
     status: u16,
     headers: HashMap<String, String>,
@@ -279,10 +306,14 @@ async fn an_admitted_first_block_is_delivered() {
         block_bytes(&h, 0),
         "body is not the first block"
     );
-    assert_eq!(
-        seen.lock().unwrap().clone(),
-        vec![(0, Some(h.reader.byte_length()))],
-        "the policy was not handed the core's conservative allowance"
+    let costs = seen.lock().unwrap().clone();
+    assert_eq!(costs.len(), 1, "policy consulted more than once: {costs:?}");
+    assert_eq!(costs[0].0, 0);
+    let cost = costs[0].1.expect("no bound for block 0");
+    assert!(
+        cost >= h.reader.byte_length(),
+        "cost {cost} did not cover the core's conservative allowance {}",
+        h.reader.byte_length()
     );
     // The block really came off the wire: the writer was asked for it.
     let requests = h.requests.lock().unwrap().clone();
@@ -478,22 +509,186 @@ async fn the_policy_receives_the_blocks_own_size_once_the_tree_knows_it() {
     assert_eq!(reply.status, 206, "{:?}", reply.headers);
     assert_eq!(reply.body, block_bytes(&h, 0));
     let (_, len) = h.reader.byte_range(0).unwrap();
-    let expected = Some(len + h.reader.padding() as u64);
+    let payload = len + h.reader.padding() as u64;
     let costs = seen.lock().unwrap().clone();
+    let cost = costs
+        .iter()
+        .find_map(|(index, cost)| (*index == 0).then_some(*cost).flatten())
+        .expect("no cost was passed for block 0");
     assert!(
-        costs.contains(&(0, expected)),
-        "cost {expected:?} was not passed to the policy: {costs:?}"
+        cost >= payload,
+        "cost {cost} did not cover the block's own bytes {payload}: {costs:?}"
     );
+    // The same policy on a core whose tree is still unknown is handed the
+    // core-wide allowance instead. Both costs carry the same metadata, so the
+    // difference is the rest of the core: this cost is the block's own size.
+    let cold = setup(4).await;
+    let cold_cost = Arc::new(Mutex::new(None));
+    let record = cold_cost.clone();
+    let cold_server = guarded_server(
+        cold.reader.clone(),
+        policy(move |index, cost| {
+            if index == 0 {
+                *record.lock().unwrap() = cost;
+            }
+            true
+        }),
+    )
+    .await;
+    let cold_target = path(&cold.reader, &cold.id, "video/mp4");
+    let cold_reply = timeout(
+        Duration::from_secs(10),
+        get(cold_server.local_addr(), &cold_target, Some("bytes=0-4095")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cold_reply.status, 206, "{:?}", cold_reply.headers);
+    let allowance = cold_cost.lock().unwrap().expect("no cold cost");
     assert!(
-        expected.unwrap() < h.reader.byte_length(),
-        "the cost was the core-wide allowance, not the block's own size"
+        allowance > cost + BLOCK as u64,
+        "cold allowance {allowance} did not exceed this cost {cost} by the rest of the core"
     );
+    cold_server.close().await;
     eprintln!(
-        "METADATA COST: policy saw {costs:?}, block byte_range={:?} padding={}",
+        "METADATA COST: policy saw {costs:?}, block byte_range={:?} padding={}, cold allowance={allowance}",
         h.reader.byte_range(0),
         h.reader.padding()
     );
     server.close().await;
+}
+
+/// NEAR-FULL: a room one byte short of the block's own admitted cost refuses the
+/// download, and the peer is never asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_one_byte_short_refuses_and_never_requests() {
+    let h = setup(4).await;
+    warm_tree(&h).await;
+    let (_, len) = h.reader.byte_range(0).unwrap();
+    let cost = len + h.reader.padding() as u64;
+    let costs = Arc::new(Mutex::new(Vec::new()));
+    let sink = costs.clone();
+    let in_flight = InFlight::new();
+    let reservation = in_flight.clone();
+    // One byte less than the block's own cost: the room cannot fit it.
+    let room = cost - 1;
+    let server = reserved_server(
+        h.reader.clone(),
+        Arc::new(move |index, cost, flight| {
+            sink.lock().unwrap().push((index, cost));
+            let cost = cost?;
+            flight.reserve(cost, room).then_some(cost)
+        }),
+        in_flight,
+    )
+    .await;
+    let target = path(&h.reader, &h.id, "video/mp4");
+    let reply = timeout(
+        Duration::from_secs(10),
+        get(server.local_addr(), &target, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.status, 507, "{:?}", reply.headers);
+    assert!(reply.body.is_empty(), "refusal carried a body");
+    assert_eq!(
+        costs.lock().unwrap().clone(),
+        vec![(0, Some(cost))],
+        "the policy was not handed the block's own cost"
+    );
+    assert_eq!(reservation.total(), 0, "a refused block left a reservation");
+    assert!(
+        h.requests.lock().unwrap().is_empty(),
+        "a refused download was requested from the peer: {:?}",
+        h.requests.lock().unwrap()
+    );
+    eprintln!(
+        "NEAR-FULL: status={} room={} cost={} in-flight={} peer block requests={:?}",
+        reply.status,
+        room,
+        cost,
+        reservation.total(),
+        h.requests.lock().unwrap()
+    );
+    server.close().await;
+}
+
+/// TWO SIMULTANEOUS MISSES: one room shared by two streams. While the first
+/// stream holds its pre-flight, the second stream's miss is refused; once the
+/// first lands, the room is free again. The in-flight total never exceeds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_misses_share_one_room_and_only_one_fits() {
+    let h = setup(4).await;
+    let in_flight = InFlight::new();
+    let reservation = in_flight.clone();
+    let costs = Arc::new(Mutex::new(Vec::new()));
+    let room = Arc::new(Mutex::new(None));
+    let (record, sink) = (room.clone(), costs.clone());
+    let policy = move |index: u64, cost: Option<u64>, flight: &InFlight| {
+        sink.lock().unwrap().push((index, cost));
+        let cost = cost?;
+        let known = *record.lock().unwrap();
+        let room = match known {
+            Some(room) => room,
+            None => {
+                *record.lock().unwrap() = Some(cost);
+                cost
+            }
+        };
+        flight.reserve(cost, room).then_some(cost)
+    };
+    let options = StreamOptions {
+        window_bytes: 0,
+        ..Default::default()
+    };
+    let mut first = ByteStream::open_reserved(
+        &h.reader,
+        h.id,
+        options.clone(),
+        RequestBag::new(),
+        Arc::new(policy.clone()),
+        in_flight.clone(),
+    )
+    .await
+    .unwrap();
+    let mut second = ByteStream::open_reserved(
+        &h.reader,
+        h.id,
+        options,
+        RequestBag::new(),
+        Arc::new(policy),
+        in_flight.clone(),
+    )
+    .await
+    .unwrap();
+    // The first stream reserves the whole room before it fetches anything.
+    first.admit_next().unwrap();
+    let held = reservation.total();
+    assert_eq!(
+        Some(held),
+        *room.lock().unwrap(),
+        "the first pre-flight did not hold the room"
+    );
+    // The second stream's miss cannot fit beside it.
+    assert!(
+        second.admit_next().is_err(),
+        "a second miss was admitted into the same room"
+    );
+    assert_eq!(
+        reservation.total(),
+        held,
+        "the refused miss changed the in-flight total"
+    );
+    // The first stream's block lands and releases the room.
+    let block = first.next().await.unwrap().unwrap();
+    assert_eq!(block.to_vec(), block_bytes(&h, 0));
+    assert_eq!(reservation.total(), 0, "the room was not released");
+    eprintln!(
+        "TWO SIMULTANEOUS MISSES: room={:?} in-flight={} policy calls={:?} peer block requests={:?}",
+        room.lock().unwrap(),
+        reservation.total(),
+        costs.lock().unwrap(),
+        h.requests.lock().unwrap()
+    );
 }
 
 /// UNKNOWN COST: a block index no core metadata can bound is refused, and the
@@ -542,4 +737,60 @@ async fn an_unbounded_cost_is_refused_instead_of_guessed() {
         h.requests.lock().unwrap()
     );
     server.close().await;
+}
+
+/// STALE PRE-FLIGHT: a decision taken before the body belongs to the block it
+/// was made for. If that block lands from another stream in between, the next
+/// uncached block is admitted on its own instead of on the stale decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_preflight_is_not_reused_for_the_next_block() {
+    let h = setup(4).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sink = calls.clone();
+    let mut stream = ByteStream::open_guarded(
+        &h.reader,
+        h.id,
+        StreamOptions {
+            window_bytes: 0,
+            ..Default::default()
+        },
+        RequestBag::new(),
+        Arc::new(move |index, _cost| {
+            sink.lock().unwrap().push(index);
+            true
+        }),
+    )
+    .await
+    .unwrap();
+    // Block 0 is uncached, so the pre-flight decides for it.
+    stream.admit_next().unwrap();
+    // Another stream caches block 0 before this stream reads it.
+    h.reader
+        .session(true)
+        .get(0, GetOptions::default())
+        .await
+        .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        first.to_vec(),
+        block_bytes(&h, 0),
+        "block 0 did not come from the cache"
+    );
+    // Block 1 is uncached and must be admitted on its own.
+    let second = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        second.to_vec(),
+        block_bytes(&h, 1),
+        "block 1 was not served"
+    );
+    assert_eq!(
+        calls.lock().unwrap().clone(),
+        vec![0, 1],
+        "the stale pre-flight carried over to the next block"
+    );
+    eprintln!(
+        "STALE PRE-FLIGHT: policy calls={:?} peer block requests={:?}",
+        calls.lock().unwrap(),
+        h.requests.lock().unwrap()
+    );
 }

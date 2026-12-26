@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub use crate::Admission;
-use crate::{ByteStream, StreamOptions};
+pub use crate::{Admission, ReservedAdmission};
+use crate::{ByteStream, InFlight, StreamOptions};
 use bytes::Bytes;
 use futures_util::stream::unfold;
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
@@ -107,13 +107,20 @@ fn unregister(shared: &Shared, id: u64) {
     }
 }
 
+/// The guarded mode installed by `bind_guarded` or `bind_reserved`.
+#[derive(Clone)]
+enum Guard {
+    Plain(Admission),
+    Reserved(ReservedAdmission, InFlight),
+}
+
 struct Shared {
     token: Option<String>,
     window_bytes: u64,
     header_timeout: Duration,
     resolve: Resolve,
-    /// Installed by `bind_guarded`: gates every uncached demand read.
-    admission: Option<Admission>,
+    /// Installed by `bind_guarded`/`bind_reserved`: gates every uncached demand read.
+    guard: Option<Guard>,
     next: AtomicU64,
     streams: Mutex<HashMap<u64, Active>>,
     progress: Mutex<HashMap<[u8; 32], u64>>,
@@ -142,14 +149,34 @@ impl BlobServer {
         resolve: Resolve,
         admission: Admission,
     ) -> io::Result<Self> {
-        Self::bind_with(addr, opts, resolve, Some(admission)).await
+        Self::bind_with(addr, opts, resolve, Some(Guard::Plain(admission))).await
+    }
+
+    /// Like [`BlobServer::bind_guarded`], but `admission` also reserves each
+    /// admitted block's cost in `in_flight`, so the bound covers the sum of the
+    /// server's outstanding downloads. Pass the same `in_flight` the policy
+    /// holds, so simultaneous streams share the bound.
+    pub async fn bind_reserved(
+        addr: SocketAddr,
+        opts: ServerOptions,
+        resolve: Resolve,
+        admission: ReservedAdmission,
+        in_flight: InFlight,
+    ) -> io::Result<Self> {
+        Self::bind_with(
+            addr,
+            opts,
+            resolve,
+            Some(Guard::Reserved(admission, in_flight)),
+        )
+        .await
     }
 
     async fn bind_with(
         addr: SocketAddr,
         opts: ServerOptions,
         resolve: Resolve,
-        admission: Option<Admission>,
+        guard: Option<Guard>,
     ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         let listener = {
@@ -172,7 +199,7 @@ impl BlobServer {
             window_bytes: opts.window_bytes,
             header_timeout: opts.header_timeout,
             resolve,
-            admission,
+            guard,
             next: AtomicU64::new(0),
             streams: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
@@ -437,8 +464,8 @@ async fn serve(
         Empty::new().map_err(|e| match e {}).boxed_unsync()
     } else {
         let active = resolved.session.is_active();
-        let admission = shared.admission.clone();
-        let guarded = admission.is_some();
+        let guard = shared.guard.clone();
+        let guarded = guard.is_some();
         // Guarded streams never prefetch: only admission-approved demand reads.
         let window_bytes = if !guarded && active && q.blob.block_length > 0 {
             shared.window_bytes
@@ -460,11 +487,15 @@ async fn serve(
         let core = resolved.session.core().clone();
         let opening = tokio::spawn({
             let bag = bag.clone();
-            let admission = admission.clone();
+            let guard = guard.clone();
             async move {
-                let opened = match admission {
-                    Some(admission) => {
+                let opened = match guard {
+                    Some(Guard::Plain(admission)) => {
                         ByteStream::open_guarded(&core, q.blob, opts, bag, admission).await
+                    }
+                    Some(Guard::Reserved(admission, in_flight)) => {
+                        ByteStream::open_reserved(&core, q.blob, opts, bag, admission, in_flight)
+                            .await
                     }
                     None => ByteStream::open(&core, q.blob, opts, bag).await,
                 };

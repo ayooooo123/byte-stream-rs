@@ -6,6 +6,7 @@ pub mod server;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use hyperblobs::BlobId;
@@ -18,27 +19,140 @@ type Range = Pin<Box<dyn Future<Output = Result<bool, CoreError>> + Send>>;
 /// Decides whether one uncached block may be downloaded.
 ///
 /// Called before every demand read that would fetch a block from peers, with
-/// the block's index and its cost in stored bytes: the core's own
-/// `byte_range(index)` length plus its encryption `padding()`, the bytes the
-/// block occupies on the wire. When the core's tree cannot report the block yet,
-/// the cost is a conservative allowance instead. `None` means no bound exists
-/// for that index; such a download is refused, never guessed.
+/// the block's index and its cost in stored bytes (see [`block_cost`]). `None`
+/// as the cost means no bound exists for that index; such a download is refused,
+/// never guessed. This policy only gates a block; see [`ReservedAdmission`] for
+/// the mode that also bounds the sum of outstanding downloads.
 pub type Admission = Arc<dyn Fn(u64, Option<u64>) -> bool + Send + Sync>;
 
-/// The stored size of block `index`, from the core's own metadata.
+/// Decides whether one uncached block may be downloaded, and reserves its cost.
 ///
-/// The core's `byte_range(index)` length plus its `padding()` when the tree
-/// knows the block, otherwise a conservative allowance: the core's total stored
-/// bytes, an upper bound on any single block. `None` when `index` is not a block
-/// of this core, where no bound exists.
+/// Called with the block's index, its cost in stored bytes, and the stream's
+/// in-flight total. To admit a block the policy reserves the cost with
+/// [`InFlight::reserve`], in the same critical section as its room check, so the
+/// bound is on the sum of the stream's outstanding downloads rather than on each
+/// miss alone, and returns the reserved bytes. The stream releases exactly that
+/// reservation when the block lands or the fetch fails, so a policy must only
+/// report a reservation it actually made. `None` refuses.
+pub type ReservedAdmission = Arc<dyn Fn(u64, Option<u64>, &InFlight) -> Option<u64> + Send + Sync>;
+
+/// Bytes admitted but not yet landed, shared by a stream and its policy.
+///
+/// A policy reserves a block's cost here, in the same critical section as its
+/// room check: [`InFlight::reserve`] is a compare-and-swap loop, so two
+/// simultaneous misses that fit individually but not together cannot both pass.
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<AtomicU64>);
+
+impl InFlight {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Atomically reserves `cost` when the outstanding total plus `cost` still
+    /// fits `room`, and reports whether it did.
+    pub fn reserve(&self, cost: u64, room: u64) -> bool {
+        let mut cur = self.0.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = cur.checked_add(cost) else {
+                return false;
+            };
+            if next > room {
+                return false;
+            }
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    /// Gives a reservation back; saturating, so a policy that admits without
+    /// reserving cannot wrap the total below zero.
+    pub fn release(&self, cost: u64) {
+        let mut cur = self.0.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_sub(cost);
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return,
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    /// The outstanding total.
+    pub fn total(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A held reservation. Releases itself on drop, so a fetch the server aborts
+/// mid-await (a disconnected client) cannot leak its reservation.
+struct Reserved {
+    in_flight: InFlight,
+    bytes: u64,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.in_flight.release(self.bytes);
+    }
+}
+
+/// The stored size of block `index`, from the core's own metadata: the bytes the
+/// block occupies plus its encryption padding (hypercore-rs `Core::byte_range`
+/// / `padding`).
+///
+/// When the tree does not know the block's size yet, the cost is the core's
+/// total stored bytes: an upper bound on any single block, so admitting it never
+/// underestimates. `None` when no bound exists at all, because `index` is not a
+/// block of this core; the caller must refuse, never guess.
+///
+/// The rows a commit writes for the block (its key, the proof's tree nodes, the
+/// bitfield page, the head and hints rows) are not part of this cost. The number
+/// of tree rows a proof may carry is not bounded by the pinned code: a peer's
+/// upgrade appends its `additional_nodes` row for row
+/// (hypercore-rs/src/merkle.rs, `verify_upgrade`), so no honest constant exists.
+/// Sizing a download against disk room needs storage-level accounting of its own.
 fn block_cost(core: &Core, index: u64) -> Option<u64> {
     let padding = core.padding() as u64;
+    let length = core.length();
     if let Ok((_, len)) = core.byte_range(index) {
         return Some(len.saturating_add(padding));
     }
-    (index < core.length()).then(|| {
+    (index < length).then(|| {
         core.byte_length()
-            .saturating_add(core.length().saturating_mul(padding))
+            .saturating_add(length.saturating_mul(padding))
+    })
+}
+
+/// Whether the policy admits `index`, whose cost must have a bound.
+fn admitted(admission: &Admission, core: &Core, index: u64) -> bool {
+    let cost = block_cost(core, index);
+    admission(index, cost) && cost.is_some()
+}
+
+/// Reserves `index`'s cost for `in_flight`, or `None` when the cost has no bound
+/// or the policy refused. The policy reserves the cost itself, in the same
+/// critical section as its room check.
+fn reserved(
+    admission: &ReservedAdmission,
+    in_flight: &InFlight,
+    core: &Core,
+    index: u64,
+) -> Option<Reserved> {
+    let cost = block_cost(core, index);
+    let bytes = admission(index, cost, in_flight)?;
+    cost?;
+    Some(Reserved {
+        in_flight: in_flight.clone(),
+        bytes,
     })
 }
 
@@ -81,6 +195,23 @@ struct Window {
     range: Option<Range>,
 }
 
+/// How a guarded stream admits an uncached block.
+#[derive(Clone)]
+enum Gate {
+    /// Consulted per block; holds no reservation.
+    Plain(Admission),
+    /// Consulted per block; reserves the cost for the stream's in-flight total.
+    Reserved(ReservedAdmission, InFlight),
+}
+
+/// A pre-flight decision, reused by the next `next` so the policy is consulted
+/// once per uncached block. The reservation is held for its `Drop`, never read.
+#[allow(dead_code)]
+enum Preflight {
+    Allowed,
+    Reserved(Reserved),
+}
+
 /// Yields the requested bytes as zero-copy slices of the core's blocks.
 pub struct ByteStream {
     session: Session,
@@ -91,10 +222,11 @@ pub struct ByteStream {
     block_end: u64,
     read: u64,
     window: Option<Window>,
-    admission: Option<Admission>,
-    /// Decision from a pre-flight [`ByteStream::admit_next`], reused by the next
-    /// `next` so a policy is consulted once per uncached block.
-    preflight: Option<bool>,
+    gate: Option<Gate>,
+    /// The decision held for the next block, taken by a pre-flight
+    /// [`ByteStream::admit_next`]; released when the block lands, the fetch
+    /// fails, or the stream drops.
+    preflight: Option<Preflight>,
 }
 
 impl ByteStream {
@@ -123,7 +255,29 @@ impl ByteStream {
         bag: RequestBag,
         admission: Admission,
     ) -> Result<Self, CoreError> {
-        Self::open_with(core, id, opts, bag, Some(admission)).await
+        Self::open_with(core, id, opts, bag, Some(Gate::Plain(admission))).await
+    }
+
+    /// Like [`ByteStream::open_guarded`], but `admission` also reserves each
+    /// admitted block's cost in `in_flight`, so the bound covers the sum of the
+    /// stream's outstanding downloads. Pass the same `in_flight` the policy
+    /// holds, so simultaneous streams share the bound.
+    pub async fn open_reserved(
+        core: &Core,
+        id: BlobId,
+        opts: StreamOptions,
+        bag: RequestBag,
+        admission: ReservedAdmission,
+        in_flight: InFlight,
+    ) -> Result<Self, CoreError> {
+        Self::open_with(
+            core,
+            id,
+            opts,
+            bag,
+            Some(Gate::Reserved(admission, in_flight)),
+        )
+        .await
     }
 
     async fn open_with(
@@ -131,10 +285,10 @@ impl ByteStream {
         id: BlobId,
         opts: StreamOptions,
         bag: RequestBag,
-        admission: Option<Admission>,
+        gate: Option<Gate>,
     ) -> Result<Self, CoreError> {
         id.fits(core)?;
-        let guarded = admission.is_some();
+        let guarded = gate.is_some();
         let window_bytes = if guarded { 0 } else { opts.window_bytes };
         let session = core.session(opts.active);
         let start = opts.start;
@@ -155,7 +309,7 @@ impl ByteStream {
             block_end,
             read: 0,
             window: None,
-            admission,
+            gate,
             preflight: None,
         };
         if remaining == 0 {
@@ -240,24 +394,37 @@ impl ByteStream {
     }
 
     /// Whether the next block can be served: a cached block always can, an
-    /// uncached one only when the policy allows its cost. A refusal here is
-    /// before any response body, so the server can answer 507.
-    pub(crate) fn admit_next(&mut self) -> Result<(), CoreError> {
-        let Some(admission) = self.admission.clone() else {
+    /// uncached one only when the policy admits its cost and, in the reserved
+    /// mode, the reservation fits. A refusal here is before any response body,
+    /// so the server can answer 507. An admitted block's reservation is held in
+    /// the stream and released when the block lands, when the fetch fails, or on
+    /// drop.
+    pub fn admit_next(&mut self) -> Result<(), CoreError> {
+        let Some(gate) = self.gate.clone() else {
             return Ok(());
         };
         if self.remaining == 0 || self.index >= self.block_end {
             return Ok(());
         }
-        let core = self.session.core();
-        if core.get_local(self.index)?.is_some() {
-            self.preflight = Some(true);
+        if self.session.core().get_local(self.index)?.is_some() {
             return Ok(());
         }
-        let cost = block_cost(core, self.index);
-        let allowed = admission(self.index, cost) && cost.is_some();
-        self.preflight = Some(allowed);
-        if allowed { Ok(()) } else { Err(refused()) }
+        let decision = match gate {
+            Gate::Plain(admission) => {
+                admitted(&admission, self.session.core(), self.index).then_some(Preflight::Allowed)
+            }
+            Gate::Reserved(admission, in_flight) => {
+                reserved(&admission, &in_flight, self.session.core(), self.index)
+                    .map(Preflight::Reserved)
+            }
+        };
+        match decision {
+            Some(decision) => {
+                self.preflight = Some(decision);
+                Ok(())
+            }
+            None => Err(refused()),
+        }
     }
 
     /// The next chunk, or `None` once the range is done.
@@ -268,23 +435,34 @@ impl ByteStream {
         }
         self.advance_window();
         // Cached blocks are served without admission; an uncached block is
-        // consulted with its cost on every miss, first fetch included.
+        // consulted with its cost on every miss, first fetch included. A
+        // reservation is held across the fetch, so a task aborted mid-await
+        // cannot leak it.
         let mut local = None;
-        if let Some(admission) = self.admission.clone() {
+        let mut held = None;
+        if let Some(gate) = self.gate.clone() {
+            // The pre-flight belongs to the index it was decided for: take it
+            // here, before the local check, so a block another stream cached in
+            // between does not carry the decision on to the next block.
+            let preflight = self.preflight.take();
             local = self.session.core().get_local(self.index)?;
             if local.is_none() {
-                let allowed = match self.preflight.take() {
-                    Some(allowed) => allowed,
-                    None => {
-                        let cost = block_cost(self.session.core(), self.index);
-                        admission(self.index, cost) && cost.is_some()
-                    }
+                held = match preflight {
+                    Some(preflight) => Some(preflight),
+                    None => match gate {
+                        Gate::Plain(admission) => {
+                            admitted(&admission, self.session.core(), self.index)
+                                .then_some(Preflight::Allowed)
+                        }
+                        Gate::Reserved(admission, in_flight) => {
+                            reserved(&admission, &in_flight, self.session.core(), self.index)
+                                .map(Preflight::Reserved)
+                        }
+                    },
                 };
-                if !allowed {
+                if held.is_none() {
                     return Err(refused());
                 }
-            } else {
-                self.preflight = None;
             }
         }
         let mut block = match local {
@@ -301,6 +479,7 @@ impl ByteStream {
                 .await?
                 .ok_or(CoreError::NotFound)?,
         };
+        drop(held);
         if self.relative > 0 {
             block = block.slice(self.relative.min(block.len())..);
             self.relative = 0;
