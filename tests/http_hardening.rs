@@ -1159,3 +1159,177 @@ async fn close_stops_a_request_that_is_still_opening() {
     .await;
     drop(client);
 }
+
+/// A completed request must not close its connection when its span is aborted
+/// later: on a reused HTTP/1.1 socket the abort would cut off the next request.
+/// The actor runtime is driven separately and stays idle here, so the finished
+/// request's drain cannot complete while the reuse happens.
+#[test]
+fn aborting_a_finished_span_keeps_a_reused_connection() {
+    let actor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let (core, _owner, film, other) = actor.block_on(async {
+        let core = Core::open(
+            &store,
+            CoreOptions {
+                key_pair: Some(KeyPair::from_seed(&[9; 32])),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let owner = core.session(true);
+        let blobs = Blobs::new(core.clone(), 4);
+        let film = blobs.put(b"abcdefgh").await.unwrap();
+        let other = blobs.put(b"ijklmnop").await.unwrap();
+        (core, owner, film, other)
+    });
+    http.block_on(async {
+        // One permit for the first request; the second waits for it, so the
+        // reuse happens while the second request is still resolving.
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let resolve: Resolve = {
+            let core = core.clone();
+            let permits = permits.clone();
+            Arc::new(move |_| {
+                let session = core.session(true);
+                let permits = permits.clone();
+                Box::pin(async move {
+                    permits.acquire().await.unwrap().forget();
+                    Some(Resolved { session })
+                })
+            })
+        };
+        let server = BlobServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            ServerOptions::default(),
+            resolve,
+        )
+        .await
+        .unwrap();
+        let mut sock = BufReader::new(TcpStream::connect(server.local_addr()).await.unwrap());
+        sock.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\n\r\n",
+                server.link(core.key(), &film, "video/mp4")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        timeout(SOCKET, async {
+            loop {
+                let mut line = String::new();
+                assert_ne!(sock.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut bytes = [0u8; 8];
+        sock.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"abcdefgh");
+        // The body is over: the request is draining, not streaming.
+        assert_eq!(server.active_streams(), 0);
+        sock.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                server.link(core.key(), &other, "video/mp4")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        until("the reused request resolving", SOCKET, || {
+            server.active_streams() == 1
+        })
+        .await;
+        // Aborting the finished request must find its drain fence and must not
+        // close the connection the second request now owns.
+        let mut cancel = Box::pin(server.abort_span(*core.key(), 0, 2));
+        std::future::poll_fn(|cx| {
+            assert!(
+                cancel.as_mut().poll(cx).is_pending(),
+                "the finished request left no fence to abort"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        sleep(Duration::from_millis(30)).await;
+        permits.add_permits(1);
+        let mut seen = Vec::new();
+        timeout(SOCKET, sock.read_to_end(&mut seen))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            seen.ends_with(b"ijklmnop"),
+            "the reused request lost its body: {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+    });
+}
+
+/// A request cancelled while its worker is still opening must not stream:
+/// the clear took its blocks, and the seek behind them is dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_span_cancels_a_pending_worker_open() {
+    let (_dir, core, id) = blob().await;
+    core.clear(id.block_offset, id.block_end().unwrap())
+        .await
+        .unwrap();
+    let _owner = core.session(true);
+    let baseline = core.session_count();
+    let server = server(core.clone(), Duration::from_secs(5)).await;
+    let mut sock = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(
+        SOCKET,
+        sock.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\nRange: bytes=1-\r\nConnection: close\r\n\r\n",
+                path(&core, &id, "video/mp4")
+            )
+            .as_bytes(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(SOCKET, async {
+        while core.pending_requests().await == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(core.session_count(), baseline + 2);
+    timeout(SOCKET, server.abort_span(*core.key(), 1, 2))
+        .await
+        .unwrap();
+    assert_eq!(core.pending_requests().await, 0);
+    let mut res = Vec::new();
+    timeout(SOCKET, sock.read_to_end(&mut res))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !res.starts_with(b"HTTP/1.1 206"),
+        "the cancelled seek still streamed: {:?}",
+        String::from_utf8_lossy(&res)
+    );
+    assert_eq!(core.session_count(), baseline);
+    assert!(!core.is_closed());
+    server.close().await;
+}

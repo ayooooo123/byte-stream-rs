@@ -161,10 +161,14 @@ impl Drop for Active {
 
 fn unregister(shared: &Arc<Shared>, id: u64) {
     let mut streams = shared.streams.lock().unwrap();
-    if let Some(a) = streams.get_mut(&id)
-        && a.drain(shared, id).is_none()
-    {
-        streams.remove(&id);
+    if let Some(a) = streams.get_mut(&id) {
+        // The body is over, so this request must never close the connection
+        // again: a reused HTTP/1.1 socket already carries the next request.
+        // The drain fence below still tracks its worker and serving actor.
+        a.close = None;
+        if a.drain(shared, id).is_none() {
+            streams.remove(&id);
+        }
     }
 }
 
@@ -650,6 +654,19 @@ async fn serve(
             }
             opened = opened_rx => opened.ok(),
         };
+        // Aborted during the open, or aborted between the open and the handoff:
+        // no stream either way. The epoch covers a suspend already resumed again,
+        // which the flag no longer shows and which must still answer 503, not 404.
+        let aborted_answer = || {
+            if suspended
+                || shared.suspended.load(Ordering::SeqCst)
+                || suspend.has_changed().unwrap_or(false)
+            {
+                empty(StatusCode::SERVICE_UNAVAILABLE)
+            } else {
+                empty(StatusCode::NOT_FOUND)
+            }
+        };
         match opened {
             Some(rx) => {
                 // A suspend that raced the open, or one already stored, must still answer
@@ -660,26 +677,21 @@ async fn serve(
                     return empty(StatusCode::SERVICE_UNAVAILABLE);
                 }
                 // The body is handed to hyper next; from here the connection may be
-                // closed to cut it off if the request is aborted mid-stream.
-                if let Some(request) = shared.streams.lock().unwrap().get_mut(&id) {
-                    request.streaming = true;
+                // closed to cut it off if the request is aborted mid-stream. An abort
+                // that landed between the open and this handoff must not serve the
+                // frames already buffered, so the registry decides under this lock.
+                {
+                    let mut streams = shared.streams.lock().unwrap();
+                    match streams.get_mut(&id) {
+                        Some(request) if request.draining.is_none() => request.streaming = true,
+                        _ => return aborted_answer(),
+                    }
                 }
                 registered.active = false;
                 body(shared, id, rx)
             }
             // Aborted while opening, or no such block: either way it is done.
-            _ => {
-                // Suspended while opening, or aborted by that same suspend: no stream.
-                // The epoch covers a suspend already resumed again, which the flag no
-                // longer shows and which must still answer 503, not 404.
-                if suspended
-                    || shared.suspended.load(Ordering::SeqCst)
-                    || suspend.has_changed().unwrap_or(false)
-                {
-                    return empty(StatusCode::SERVICE_UNAVAILABLE);
-                }
-                return empty(StatusCode::NOT_FOUND);
-            }
+            _ => return aborted_answer(),
         }
     };
 
