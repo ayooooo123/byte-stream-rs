@@ -119,7 +119,10 @@ impl Drop for Reserved {
 /// of tree rows a proof may carry is not bounded by the pinned code: a peer's
 /// upgrade appends its `additional_nodes` row for row
 /// (hypercore-rs/src/merkle.rs, `verify_upgrade`), so no honest constant exists.
-/// Sizing a download against disk room needs storage-level accounting of its own.
+/// Sizing a download against disk room needs storage-level accounting of its
+/// own: the store underneath is a log/SST/manifest store
+/// (tinyrocks-rs/src/{wal,manifest,sst}.rs), so the bytes it occupies are not a
+/// function of the rows one write touches either.
 fn block_cost(core: &Core, index: u64) -> Option<u64> {
     let padding = core.padding() as u64;
     let length = core.length();
