@@ -83,11 +83,21 @@ struct Active {
     // Opening the stream, then pumping it: the task whose abort drops both.
     task: Option<(Core, JoinHandle<()>)>,
     draining: Option<watch::Receiver<()>>,
+    // Closes the request's connection when the request is aborted.
+    close: Option<watch::Sender<bool>>,
 }
 
 impl Active {
     fn uses(&self, key: [u8; 32]) -> bool {
         self.key == key || self.serving == Some(key)
+    }
+
+    // A paused client never reads, so hyper would hold the socket open waiting to
+    // write a body nobody takes. Closing the connection drops the body at once.
+    fn close_connection(&mut self) {
+        if let Some(close) = self.close.take() {
+            let _ = close.send(true);
+        }
     }
 
     fn keep_after_clear(&mut self, key: [u8; 32]) -> bool {
@@ -267,9 +277,14 @@ impl BlobServer {
     pub fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         let mut streams = self.shared.streams.lock().unwrap();
         streams.retain(|&id, a| {
-            except.is_some_and(|k| a.uses(k))
-                || only.is_some_and(|k| a.keep_after_clear(k))
-                || a.drain(&self.shared, id).is_some()
+            if except.is_some_and(|k| a.uses(k)) || only.is_some_and(|k| a.keep_after_clear(k)) {
+                return true;
+            }
+            if a.drain(&self.shared, id).is_some() {
+                a.close_connection();
+                return true;
+            }
+            false
         });
     }
 
@@ -281,16 +296,21 @@ impl BlobServer {
         }
         let mut fences = Vec::new();
         self.shared.streams.lock().unwrap().retain(|&id, request| {
-            if request.end_block <= start
+            // A request whose span is empty covers no block, so no clear can
+            // invalidate it: cancelling it would be a false cancel.
+            if request.start_block >= request.end_block
+                || request.end_block <= start
                 || request.start_block >= end
                 || request.keep_after_clear(key)
             {
                 return true;
             }
-            let Some(fence) = request.drain(&self.shared, id) else {
-                return false;
+            let fence = match request.drain(&self.shared, id) {
+                Some(fence) => fence.clone(),
+                None => return false,
             };
-            fences.push(fence.clone());
+            request.close_connection();
+            fences.push(fence);
             true
         });
         for mut fence in fences {
@@ -326,15 +346,23 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
                 let header_timeout = shared.header_timeout;
                 conns.spawn(async move {
                     let _permit = permit;
+                    // Aborting a request closes its connection; the sender stays alive
+                    // for the connection's whole lifetime, not just one request.
+                    let (close, mut closed) = watch::channel(false);
                     let svc = hyper::service::service_fn(move |req| {
                         let shared = shared.clone();
-                        async move { Ok::<_, Infallible>(handle(shared, req).await) }
+                        let close = close.clone();
+                        async move { Ok::<_, Infallible>(handle(shared, req, close).await) }
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
+                    let conn = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
                         .header_read_timeout(header_timeout)
-                        .serve_connection(TokioIo::new(sock), svc)
-                        .await;
+                        .serve_connection(TokioIo::new(sock), svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = closed.changed() => {}
+                    }
                 });
             }
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
@@ -423,7 +451,11 @@ fn parse_range(raw: &str) -> Option<RangeSpec> {
     }
 }
 
-async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Body> {
+async fn handle(
+    shared: Arc<Shared>,
+    req: Request<Incoming>,
+    close: watch::Sender<bool>,
+) -> Response<Body> {
     let head = match *req.method() {
         Method::OPTIONS => return cors(empty(StatusCode::NO_CONTENT)),
         Method::GET => false,
@@ -446,7 +478,7 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Body> {
     if shared.suspended.load(Ordering::SeqCst) {
         return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
     }
-    cors(serve(shared, q, range, head).await)
+    cors(serve(shared, q, range, head, close).await)
 }
 
 async fn serve(
@@ -454,6 +486,7 @@ async fn serve(
     q: Query,
     range: Option<RangeSpec>,
     head: bool,
+    close: watch::Sender<bool>,
 ) -> Response<Body> {
     // Register before the first await. A clear while the key resolves must
     // not let this request start fetching the deleted blocks afterwards.
@@ -471,6 +504,7 @@ async fn serve(
             abort: Some(abort),
             task: None,
             draining: None,
+            close: Some(close),
         },
     );
     let mut registered = OpeningRegistered {

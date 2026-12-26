@@ -374,6 +374,148 @@ async fn abort_span_tracks_an_alternate_before_and_after_resolution() {
     server.close().await;
 }
 
+/// A blob with no blocks occupies an empty span, so an overlapping clear must not
+/// cancel its request: it is still waiting to be served.
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_span_keeps_a_request_whose_blob_has_no_blocks() {
+    let (_dir, core, _) = blob().await;
+    let empty = Blobs::new(core.clone(), 4).put(b"").await.unwrap();
+    assert_eq!(empty.block_length, 0);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let resolve: Resolve = {
+        let gate = gate.clone();
+        let core = core.clone();
+        Arc::new(move |_| {
+            let session = core.session(true);
+            let gate = gate.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                Some(Resolved { session })
+            })
+        })
+    };
+    let server = BlobServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerOptions {
+            token: None,
+            ..Default::default()
+        },
+        resolve,
+    )
+    .await
+    .unwrap();
+    let mut sock = TcpStream::connect(server.local_addr()).await.unwrap();
+    sock.write_all(
+        format!(
+            "GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            path(&core, &empty, "video/mp4")
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    until("the empty request resolving", SOCKET, || {
+        server.active_streams() == 1
+    })
+    .await;
+    // The clear's span covers the empty blob's block offset.
+    server.abort_span(*core.key(), 1, 3).await;
+    gate.notify_one();
+    let mut response = Vec::new();
+    timeout(SOCKET, sock.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    until("the empty request released", SOCKET, || {
+        server.active_streams() == 0
+    })
+    .await;
+    server.close().await;
+}
+
+/// A client that stops reading backpressures its connection. Aborting the request
+/// must close that connection: hyper cannot write a body to a client that never
+/// reads, so a paused client would otherwise hold the socket, the body and the
+/// prefetch buffer behind it open for as long as it likes.
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_streams_closes_a_backpressured_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let core = Core::open(
+        &store,
+        CoreOptions {
+            key_pair: Some(KeyPair::from_seed(&[3; 32])),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Blocks bigger than any socket buffer, so a paused client cannot drain the body.
+    let data = vec![3u8; 8 << 22];
+    let id = Blobs::new(core.clone(), 4 << 20).put(&data).await.unwrap();
+    let server = server(core.clone(), Duration::from_secs(5)).await;
+    let mut client = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(
+        SOCKET,
+        client.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\n\r\n",
+                path(&core, &id, "video/mp4")
+            )
+            .as_bytes(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Read the headers only; the rest of the body backpressures the server.
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    timeout(SOCKET, async {
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(n > 0, "socket closed before the headers");
+            seen.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&seen).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&seen)
+    );
+    until("the body in flight", SOCKET, || {
+        server.active_streams() == 1
+    })
+    .await;
+    sleep(SHORT).await;
+    server.abort_streams(None, None);
+    until("the request released", SOCKET, || {
+        server.active_streams() == 0
+    })
+    .await;
+    // Draining to the end must not deliver the frames the server had buffered:
+    // the aborted connection is closed, not kept for a client that never reads.
+    let mut rest = Vec::new();
+    let _ = timeout(SOCKET, client.read_to_end(&mut rest))
+        .await
+        .expect("the aborted connection stayed open");
+    assert!(
+        rest.len() < 12 << 20,
+        "the aborted connection kept writing {} bytes",
+        rest.len()
+    );
+    server.close().await;
+}
+
 #[test]
 fn abort_span_fences_an_already_connected_peer_reply() {
     check_queued_reply(Stop::Active)
