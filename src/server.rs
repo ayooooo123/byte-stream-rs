@@ -502,7 +502,12 @@ async fn serve(
             _ => {
                 unregister(&shared, id);
                 // Suspended while opening, or aborted by that same suspend: no stream.
-                if suspended || shared.suspended.load(Ordering::SeqCst) {
+                // The epoch covers a suspend already resumed again, which the flag no
+                // longer shows and which must still answer 503, not 404.
+                if suspended
+                    || shared.suspended.load(Ordering::SeqCst)
+                    || suspend.has_changed().unwrap_or(false)
+                {
                     return empty(StatusCode::SERVICE_UNAVAILABLE);
                 }
                 return empty(StatusCode::NOT_FOUND);

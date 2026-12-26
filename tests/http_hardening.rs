@@ -229,6 +229,45 @@ async fn a_request_opening_when_the_server_suspends_gets_503() {
     server.close().await;
 }
 
+/// A suspend that is resumed again before the opening request is scheduled must
+/// still answer 503: the abort it caused reaches the request after the flag is
+/// clear, and the epoch, not the flag, decides the status then.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opening_request_keeps_its_503_after_the_server_resumes() {
+    let (_dir, core, id) = blob().await;
+    core.clear(id.block_offset, id.block_end().unwrap())
+        .await
+        .unwrap();
+    let server = server(core.clone(), Duration::from_secs(5)).await;
+    let mut client = timeout(SOCKET, TcpStream::connect(server.local_addr()))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(
+        SOCKET,
+        client.write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\nRange: bytes=1-\r\n\r\n",
+                path(&core, &id, "video/mp4")
+            )
+            .as_bytes(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    until("opening request", SHORT, || server.active_streams() == 1).await;
+    server.set_suspended(true);
+    server.set_suspended(false);
+    let head = timeout(SOCKET, read_headers(client))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert_eq!(server.active_streams(), 0);
+    server.close().await;
+}
+
 /// A suspend cuts off a body already in flight: JS `suspend()` aborts its registered
 /// streams, so a request that is streaming when the suspend lands stops now.
 #[tokio::test(flavor = "multi_thread")]
