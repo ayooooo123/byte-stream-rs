@@ -79,7 +79,7 @@ async fn window_slides_with_the_reader_and_closes_with_it() {
         window_bytes: 16 * BLOCK as u64,
         active: true,
     };
-    let mut s = ByteStream::open(&reader, id, opts, RequestBag::new())
+    let mut s = ByteStream::open(&reader, id, opts.clone(), RequestBag::new())
         .await
         .unwrap();
     assert_eq!(s.window(), Some((50, 66)));
@@ -109,6 +109,13 @@ async fn window_slides_with_the_reader_and_closes_with_it() {
     }
     assert!(got == data[start as usize..], "bytes differ");
 
+    assert!(reader.has_range(50, 200));
+    let cached = ByteStream::open(&reader, id, opts, RequestBag::new())
+        .await
+        .unwrap();
+    assert_eq!(cached.window(), Some((50, 66)));
+    drop(cached);
+
     let mut s = ByteStream::open(
         &reader,
         id,
@@ -137,7 +144,7 @@ async fn window_slides_with_the_reader_and_closes_with_it() {
 }
 
 // A core this device wrote and then freed keeps its key pair: being writable says nothing about where its
-// blocks are. Its read prefetches from a peer; a range whose blocks are all here does not.
+// blocks are. It prefetches from a peer unless the entire requested range is local.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_freed_writable_core_prefetches_and_a_whole_range_does_not() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

@@ -21,7 +21,7 @@ pub struct StreamOptions {
     /// Bytes to read; `None`: to the end of the blob.
     pub length: Option<u64>,
     /// Bytes to keep requested ahead of the reader; 0 turns prefetch off.
-    /// A range whose blocks are all here never prefetches.
+    /// Writable cores skip windows for fully local ranges.
     pub window_bytes: u64,
     /// Whether the stream's session counts as an active session.
     pub active: bool,
@@ -119,24 +119,19 @@ impl ByteStream {
             s.relative = relative as usize;
         }
         if opts.window_bytes > 0 {
-            // The block holding the last requested byte, from the actual block boundaries
-            // rather than a fixed block size. The seek does not wait for a peer, so opening
-            // never stalls on a byte past the local tree: a local prefix stays readable offline.
+            // Never wait for a peer just to size a window: a local prefix can be read offline.
             let end_block = if start + remaining >= id.byte_length {
                 s.block_end
             } else {
                 let last = id.byte_offset + start + remaining - 1;
-                match s.session.seek(last, false).await? {
-                    Some((i, _)) => (i + 1).min(s.block_end),
-                    // The end byte is past the local tree, so its block is unknown and a
-                    // window could run to the whole blob. Fail closed: stop at the block the
-                    // read starts in, prefetching nothing past what the reader already has.
-                    None => s.index,
-                }
+                let Some((i, _)) = s.session.seek(last, false).await? else {
+                    return Ok(s);
+                };
+                (i + 1).min(s.block_end)
             };
-            // Whether the blocks are here decides it, not whether the core is writable: a core this
-            // device wrote and then freed keeps its key pair with none of its blocks.
-            if core.has_range(s.index, end_block) {
+            // A writer keeps its key pair after clearing blocks. Readers always register
+            // a known window, even if its blocks are already cached.
+            if s.session.writable() && core.has_range(s.index, end_block) {
                 return Ok(s);
             }
             // Same sizing as PearTube's blob server: blocks of the blob's mean size, at least 4 KiB.

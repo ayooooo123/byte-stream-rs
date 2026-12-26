@@ -83,6 +83,9 @@ struct Active {
     // Opening the stream, then pumping it: the task whose abort drops both.
     task: Option<(Core, JoinHandle<()>)>,
     draining: Option<watch::Receiver<()>>,
+    // Set once the response body is handed to hyper, so the connection may be
+    // closed to cut it off; before that the request still owes the client a status.
+    streaming: bool,
     // Closes the request's connection when the request is aborted.
     close: Option<watch::Sender<bool>>,
 }
@@ -94,7 +97,12 @@ impl Active {
 
     // A paused client never reads, so hyper would hold the socket open waiting to
     // write a body nobody takes. Closing the connection drops the body at once.
+    // A request still resolving or opening has no body to cut off, and closing its
+    // socket would drop the 503 it still has to send, so only a streaming body closes.
     fn close_connection(&mut self) {
+        if !self.streaming {
+            return;
+        }
         if let Some(close) = self.close.take() {
             let _ = close.send(true);
         }
@@ -171,6 +179,9 @@ struct Shared {
     progress: Mutex<HashMap<[u8; 32], u64>>,
     /// JS `suspended`: requests get 503, also one still resolving when the suspend began.
     suspended: AtomicBool,
+    /// Bumped on every suspend. A request subscribed before the bump turns a suspend that
+    /// lands mid-resolve or mid-open into a 503, and keeps it through a later resume.
+    suspend_epoch: watch::Sender<u64>,
 }
 
 pub struct BlobServer {
@@ -207,6 +218,7 @@ impl BlobServer {
             streams: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
             suspended: AtomicBool::new(false),
+            suspend_epoch: watch::channel(0u64).0,
         });
         let accept = tokio::spawn(accept_loop(listener, shared.clone()));
         Ok(Self {
@@ -272,10 +284,11 @@ impl BlobServer {
     }
 
     /// Cuts streams (of `only`, or all but `except`) off at once, e.g.
-    /// before their blocks are cleared. Their requests are cancelled, their
-    /// sessions and windows dropped immediately, and their connections closed, so a
-    /// client that stopped reading cannot hold the socket, the body or the window
-    /// behind it open.
+    /// before their blocks are cleared. Their requests are cancelled and their
+    /// sessions and windows dropped immediately. A request already streaming a body
+    /// has its connection closed, so a client that stopped reading cannot hold the
+    /// socket, the body or the window behind it open; one still resolving or opening
+    /// is left to answer its own status.
     pub fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         let mut streams = self.shared.streams.lock().unwrap();
         streams.retain(|&id, a| {
@@ -291,8 +304,8 @@ impl BlobServer {
     }
 
     /// Stop requests for blobs overlapping `[start, end)` on this core,
-    /// including those still resolving their session, and close their connections.
-    /// Other blobs keep streaming.
+    /// including those still resolving their session or still opening. Other blobs
+    /// keep streaming; a request already streaming a body has its connection closed.
     pub async fn abort_span(&self, key: [u8; 32], start: u64, end: u64) {
         if start >= end {
             return;
@@ -321,13 +334,18 @@ impl BlobServer {
         }
     }
 
-    /// JS `suspend()` / `resume()`: while suspended every request, also one whose key was still
-    /// resolving when the suspend began, gets `503 Service Unavailable` instead of a stream.
+    /// JS `suspend()` / `resume()`: while suspended every request, whatever its method or
+    /// query and also one whose key was still resolving when the suspend began, gets
+    /// `503 Service Unavailable` instead of a stream. The epoch wakes a request that is
+    /// already resolving or opening; it is not reset on resume, so that request keeps its 503.
+    /// Suspension interrupts: JS `suspend()` aborts its registered streams, so a body
+    /// already in flight is cut off now, not only the next request refused.
     pub fn set_suspended(&self, suspended: bool) {
-        // Ordered with stream registration under the same lock: a suspend that takes
-        // the lock before a request registers makes that request refuse to start.
-        let _streams = self.shared.streams.lock().unwrap();
         self.shared.suspended.store(suspended, Ordering::SeqCst);
+        if suspended {
+            self.shared.suspend_epoch.send_modify(|epoch| *epoch += 1);
+            self.abort_streams(None, None);
+        }
     }
 
     /// Stops accepting, drops every connection and stream.
@@ -462,6 +480,12 @@ async fn handle(
     req: Request<Incoming>,
     close: watch::Sender<bool>,
 ) -> Response<Body> {
+    // JS `suspend()`: while the node is suspended every request gets 503, whatever its
+    // method or query, so this runs before the method and token checks.
+    let mut suspend = shared.suspend_epoch.subscribe();
+    if shared.suspended.load(Ordering::SeqCst) {
+        return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
+    }
     let head = match *req.method() {
         Method::OPTIONS => return cors(empty(StatusCode::NO_CONTENT)),
         Method::GET => false,
@@ -481,10 +505,7 @@ async fn handle(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_range);
-    if shared.suspended.load(Ordering::SeqCst) {
-        return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
-    }
-    cors(serve(shared, q, range, head, close).await)
+    cors(serve(shared, q, range, head, close, suspend).await)
 }
 
 async fn serve(
@@ -493,6 +514,7 @@ async fn serve(
     range: Option<RangeSpec>,
     head: bool,
     close: watch::Sender<bool>,
+    mut suspend: watch::Receiver<u64>,
 ) -> Response<Body> {
     // Register before the first await. A clear while the key resolves must
     // not let this request start fetching the deleted blocks afterwards.
@@ -510,6 +532,7 @@ async fn serve(
             abort: Some(abort),
             task: None,
             draining: None,
+            streaming: false,
             close: Some(close),
         },
     );
@@ -521,9 +544,12 @@ async fn serve(
     let resolved = tokio::select! {
         biased;
         _=&mut aborted=>return empty(StatusCode::SERVICE_UNAVAILABLE),
+        _=suspend.changed()=>return empty(StatusCode::SERVICE_UNAVAILABLE),
         resolved=(shared.resolve)(q.key)=>resolved,
     };
-    if shared.suspended.load(Ordering::SeqCst) {
+    // The node may have suspended while the key resolved: its store is closing, so no
+    // stream. The flag catches a suspend already stored, the epoch one that raced it.
+    if shared.suspended.load(Ordering::SeqCst) || suspend.has_changed().unwrap_or(false) {
         return empty(StatusCode::SERVICE_UNAVAILABLE);
     }
     let Some(resolved) = resolved else {
@@ -614,18 +640,46 @@ async fn serve(
                 }),
             ));
         }
+        let mut suspended = false;
         let opened = tokio::select! {
             biased;
             _ = &mut aborted => None,
+            _ = suspend.changed() => {
+                suspended = true;
+                None
+            }
             opened = opened_rx => opened.ok(),
         };
         match opened {
             Some(rx) => {
+                // A suspend that raced the open, or one already stored, must still answer
+                // 503 before the stream is served: the flag covers a suspend whose epoch
+                // bump the wait had not seen, the epoch one that landed after the wait.
+                if shared.suspended.load(Ordering::SeqCst) || suspend.has_changed().unwrap_or(false)
+                {
+                    return empty(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                // The body is handed to hyper next; from here the connection may be
+                // closed to cut it off if the request is aborted mid-stream.
+                if let Some(request) = shared.streams.lock().unwrap().get_mut(&id) {
+                    request.streaming = true;
+                }
                 registered.active = false;
                 body(shared, id, rx)
             }
             // Aborted while opening, or no such block: either way it is done.
-            _ => return empty(StatusCode::NOT_FOUND),
+            _ => {
+                // Suspended while opening, or aborted by that same suspend: no stream.
+                // The epoch covers a suspend already resumed again, which the flag no
+                // longer shows and which must still answer 503, not 404.
+                if suspended
+                    || shared.suspended.load(Ordering::SeqCst)
+                    || suspend.has_changed().unwrap_or(false)
+                {
+                    return empty(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                return empty(StatusCode::NOT_FOUND);
+            }
         }
     };
 
