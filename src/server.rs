@@ -272,8 +272,10 @@ impl BlobServer {
     }
 
     /// Cuts streams (of `only`, or all but `except`) off at once, e.g.
-    /// before their blocks are cleared. Their requests are cancelled and their
-    /// sessions and windows dropped immediately; the sockets stay open.
+    /// before their blocks are cleared. Their requests are cancelled, their
+    /// sessions and windows dropped immediately, and their connections closed, so a
+    /// client that stopped reading cannot hold the socket, the body or the window
+    /// behind it open.
     pub fn abort_streams(&self, only: Option<[u8; 32]>, except: Option<[u8; 32]>) {
         let mut streams = self.shared.streams.lock().unwrap();
         streams.retain(|&id, a| {
@@ -289,7 +291,8 @@ impl BlobServer {
     }
 
     /// Stop requests for blobs overlapping `[start, end)` on this core,
-    /// including those still resolving their session. Other blobs keep streaming.
+    /// including those still resolving their session, and close their connections.
+    /// Other blobs keep streaming.
     pub async fn abort_span(&self, key: [u8; 32], start: u64, end: u64) {
         if start >= end {
             return;
