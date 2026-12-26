@@ -32,7 +32,7 @@ use hyperblobs::BlobId;
 use hypercore::{CoreError, RequestBag, Session};
 use hypercore_id_encoding::z32;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 /// PearTube's default window: 96 MiB ahead of the HTTP cursor.
@@ -116,6 +116,9 @@ struct Shared {
     progress: Mutex<HashMap<[u8; 32], u64>>,
     /// JS `suspended`: requests get 503, also one still resolving when the suspend began.
     suspended: AtomicBool,
+    /// Bumped on every suspend. A request subscribed before the bump turns a suspend that
+    /// lands mid-resolve or mid-open into a 503, and keeps it through a later resume.
+    suspend_epoch: watch::Sender<u64>,
 }
 
 pub struct BlobServer {
@@ -151,6 +154,7 @@ impl BlobServer {
             streams: Mutex::new(HashMap::new()),
             progress: Mutex::new(HashMap::new()),
             suspended: AtomicBool::new(false),
+            suspend_epoch: watch::channel(0u64).0,
         });
         let accept = tokio::spawn(accept_loop(listener, shared.clone()));
         Ok(Self {
@@ -213,10 +217,15 @@ impl BlobServer {
         });
     }
 
-    /// JS `suspend()` / `resume()`: while suspended every request, also one whose key was still
-    /// resolving when the suspend began, gets `503 Service Unavailable` instead of a stream.
+    /// JS `suspend()` / `resume()`: while suspended every request, whatever its method or
+    /// query and also one whose key was still resolving when the suspend began, gets
+    /// `503 Service Unavailable` instead of a stream. The epoch wakes a request that is
+    /// already resolving or opening; it is not reset on resume, so that request keeps its 503.
     pub fn set_suspended(&self, suspended: bool) {
         self.shared.suspended.store(suspended, Ordering::SeqCst);
+        if suspended {
+            self.shared.suspend_epoch.send_modify(|epoch| *epoch += 1);
+        }
     }
 
     /// Stops accepting, drops every connection and stream.
@@ -339,6 +348,12 @@ fn parse_range(raw: &str) -> Option<RangeSpec> {
 }
 
 async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Body> {
+    // JS `suspend()`: while the node is suspended every request gets 503, whatever its
+    // method or query, so this runs before the method and token checks.
+    let mut suspend = shared.suspend_epoch.subscribe();
+    if shared.suspended.load(Ordering::SeqCst) {
+        return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
+    }
     let head = match *req.method() {
         Method::OPTIONS => return cors(empty(StatusCode::NO_CONTENT)),
         Method::GET => false,
@@ -358,18 +373,25 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Body> {
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_range);
-    if shared.suspended.load(Ordering::SeqCst) {
-        return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
-    }
-    let resolved = (shared.resolve)(q.key).await;
+    // Race the resolver against a suspend: a suspend that lands while the key is
+    // resolving answers 503 at once instead of waiting on a store that is closing,
+    // and the epoch keeps that answer through a later resume.
+    let resolved = tokio::select! {
+        biased;
+        _ = suspend.changed() => {
+            return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        resolved = (shared.resolve)(q.key) => resolved,
+    };
     // The node may have suspended while the key resolved: its store is closing, so no stream.
-    if shared.suspended.load(Ordering::SeqCst) {
+    // The flag catches a suspend already stored, the epoch one that raced the resolve.
+    if shared.suspended.load(Ordering::SeqCst) || suspend.has_changed().unwrap_or(false) {
         return cors(empty(StatusCode::SERVICE_UNAVAILABLE));
     }
     let Some(resolved) = resolved else {
         return cors(empty(StatusCode::NOT_FOUND));
     };
-    cors(serve(shared, q, range, head, resolved).await)
+    cors(serve(shared, q, range, head, resolved, suspend).await)
 }
 
 async fn serve(
@@ -378,6 +400,7 @@ async fn serve(
     range: Option<RangeSpec>,
     head: bool,
     resolved: Resolved,
+    mut suspend: watch::Receiver<u64>,
 ) -> Response<Body> {
     if q.blob.fits(resolved.session.core()).is_err() {
         return empty(StatusCode::RANGE_NOT_SATISFIABLE);
@@ -449,19 +472,36 @@ async fn serve(
             id,
             active: true,
         };
+        let mut suspended = false;
         let opened = tokio::select! {
             biased;
             _ = &mut aborted => None,
+            _ = suspend.changed() => {
+                suspended = true;
+                None
+            }
             opened = opened_rx => opened.ok(),
         };
         match opened {
             Some(Ok(stream)) => {
+                // A suspend that raced the open, or one already stored, must still answer
+                // 503 before the stream is served: the flag covers a suspend whose epoch
+                // bump the wait had not seen, the epoch one that landed after the wait.
+                if shared.suspended.load(Ordering::SeqCst) || suspend.has_changed().unwrap_or(false)
+                {
+                    unregister(&shared, id);
+                    return empty(StatusCode::SERVICE_UNAVAILABLE);
+                }
                 registered.active = false;
                 body(shared, id, q.key, start, stream)
             }
             // Aborted while opening, or no such block: either way it is done.
             _ => {
                 unregister(&shared, id);
+                if suspended {
+                    // Suspended while opening: the open was cut off, so no stream.
+                    return empty(StatusCode::SERVICE_UNAVAILABLE);
+                }
                 return empty(StatusCode::NOT_FOUND);
             }
         }
